@@ -1600,7 +1600,19 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     }
                 }
 
-                var moduleFile = processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC).LoadedModules.ImageLoadOrUnload(data, isLoad, fileName);
+                var imageProcess = processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                TraceModuleFile moduleFile;
+                lock (UniversalMappingSyncRoot)
+                {
+                    if (isLoad && data.ImageSize != 0)
+                    {
+                        ulong imageSize = (uint)data.ImageSize;
+                        ulong end = imageSize - 1 > ulong.MaxValue - data.ImageBase
+                            ? ulong.MaxValue : data.ImageBase + imageSize - 1;
+                        universalConverter?.OnNativeModuleLoad(this, imageProcess, data.ImageBase, end, data.TimeStampQPC);
+                    }
+                    moduleFile = imageProcess.LoadedModules.ImageLoadOrUnload(data, isLoad, fileName);
+                }
                 // TODO review:  is using the timestamp the best way to make the association
                 if (lastDbgData != null && data.TimeStampQPC == lastDbgData.TimeStampQPC)
                 {
@@ -1857,8 +1869,10 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         // Get the previous event on the same thread.
                         EventIndex eventIndex = pastEventInfo.GetEventIndex(prevEventIndex);
                         Debug.Assert(eventIndex != EventIndex.Invalid); // We don't delete CLR events and that is the only way eventIndexes can be invalid
-                        AddStackToEvent(eventIndex, callStackIndex);
-                        universalConverter?.OnStackAddedToEvent(process, eventIndex, pastEventInfo.GetTimeStampQPC(prevEventIndex), callStackIndex);
+                        if (AddStackToEvent(eventIndex, callStackIndex))
+                        {
+                            universalConverter?.OnStackAddedToEvent(process, eventIndex, pastEventInfo.GetTimeStampQPC(prevEventIndex), callStackIndex);
+                        }
                         pastEventInfo.GetEventCounts(prevEventIndex).m_stackCount++;
                         return;
                     }
@@ -1894,8 +1908,10 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
                 // Get the previous event and add stack
                 EventIndex eventIndex = pastEventInfo.GetEventIndex(prevEventIndex);
-                AddStackToEvent(eventIndex, callStackIndex);
-                universalConverter?.OnStackAddedToEvent(process, eventIndex, pastEventInfo.GetTimeStampQPC(prevEventIndex), callStackIndex);
+                if (AddStackToEvent(eventIndex, callStackIndex))
+                {
+                    universalConverter?.OnStackAddedToEvent(process, eventIndex, pastEventInfo.GetTimeStampQPC(prevEventIndex), callStackIndex);
+                }
                 pastEventInfo.GetEventCounts(prevEventIndex).m_stackCount++;
 
                 return;
@@ -3033,6 +3049,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
                     KernelStackFrames.Add(eventLog.CallStacks.CodeAddresses.GetOrCreateCodeAddressIndex(Thread.Process, address));
                 }
+                eventLog.universalConverter?.OnIncompleteStackFragment(eventLog, this);
 
                 // Optimization: because process 0 and 4 never have user mode stacks, don't wait around waiting for
                 // the user mode part, so mark it as complete and ready to go.
@@ -3153,11 +3170,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         if (UserModeStackIndex >= 0)
                         {
                             // Failsafe if the assert fails, drop the stack since it is just the thread and process anyway.
-                            eventLog.AddStackToEvent(EventIndex, UserModeStackIndex);
-                            eventLog.universalConverter?.OnStackAddedToEvent(Thread.Process, EventIndex, EventTimeStampQPC, UserModeStackIndex, BlockingEventIndex);
-                            if (BlockingEventIndex != Tracing.EventIndex.Invalid)
+                            if (eventLog.AddStackToEvent(EventIndex, UserModeStackIndex))
                             {
-                                eventLog.cswitchBlockingEventsToStacks.Add(new EventsToStackIndex(BlockingEventIndex, UserModeStackIndex));
+                                eventLog.universalConverter?.OnStackAddedToEvent(Thread.Process, EventIndex, EventTimeStampQPC, UserModeStackIndex, BlockingEventIndex);
+                                if (BlockingEventIndex != Tracing.EventIndex.Invalid)
+                                {
+                                    eventLog.cswitchBlockingEventsToStacks.Add(new EventsToStackIndex(BlockingEventIndex, UserModeStackIndex));
+                                }
                             }
 
                             // Trace.WriteLine("Writing Stack " + UserModeStackIndex + " for Event " + EventIndex);
@@ -3208,6 +3227,16 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             /// returns true if the IncompleteStack is dead (just waiting to be reused).
             /// </summary>
             internal bool IsDead { get { return Thread == null; } }
+            internal void ReplaceTakenKernelFrames(TraceLog log, TraceProcess owner, HashSet<CodeAddressIndex> taken)
+            {
+                for (int i = 0; i < KernelStackFrames.Count; i++)
+                {
+                    if (taken.Contains(KernelStackFrames[i]))
+                    {
+                        KernelStackFrames[i] = log.CodeAddresses.ReplaceTakenCodeAddressIndex(owner, KernelStackFrames[i]);
+                    }
+                }
+            }
 
             // Stuff about the event itself.
             internal EventIndex EventIndex { get; private set; } // We remember the event index for this stack mostly so we can know when this entry is
@@ -3236,7 +3265,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
             // If the kernel data comes in before the user stack (a common case), we can't create a stack index
             // (because we don't know the thread-end of the stack), so we simply remember it.
-            private GrowableArray<CodeAddressIndex> KernelStackFrames;
+            internal GrowableArray<CodeAddressIndex> KernelStackFrames;
 
             // If data for the user stack comes in first, we can convert it immediately to a stack index.
             internal CallStackIndex UserModeStackIndex { get; private set; }
@@ -3404,8 +3433,10 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
                             // Note that we don't interfere with the splicing of kernel and user mode stacks because we do
                             // see user mode stacks delayed and have a new style user mode stack spliced in.
-                            AddStackToEvent(eventIndex, callStackIndex);
-                            universalConverter?.OnStackAddedToEvent(thread.Process, eventIndex, data.TimeStampQPC, callStackIndex);
+                            if (AddStackToEvent(eventIndex, callStackIndex))
+                            {
+                                universalConverter?.OnStackAddedToEvent(thread.Process, eventIndex, data.TimeStampQPC, callStackIndex);
+                            }
                             if (countForEvent != null)
                             {
                                 countForEvent.m_stackCount++;   // Update stack counts
@@ -4569,7 +4600,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// <summary>
         /// Add a new entry that associates the stack 'stackIndex' with the event with index 'eventIndex'
         /// </summary>
-        internal void AddStackToEvent(EventIndex eventIndex, CallStackIndex stackIndex)
+        internal bool AddStackToEvent(EventIndex eventIndex, CallStackIndex stackIndex)
         {
             int whereToInsertIndex = eventsToStacks.Count;
             if (IsRealTime)
@@ -4586,7 +4617,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         if (prevIndex == eventIndex)
                         {
                             DebugWarn(true, "Warning, two stacks given to the same event with ID " + eventIndex + " discarding the second one", null);
-                            return;
+                            return false;
                         }
                         whereToInsertIndex++;   // insert after this index is bigger than the element compared.
                         break;
@@ -4614,27 +4645,31 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             }
 #endif
             eventsToStacks.Insert(whereToInsertIndex, new EventsToStackIndex(eventIndex, stackIndex));
+            return true;
         }
 
         /// <summary>
         /// Changes the stack associated with 'eventIndex' (previously set by AddStackToEvent) to 'stackIndex'.
         /// This is intended for recent events, so the search starts at the end.
         /// </summary>
-        internal void ReplaceStackForEvent(EventIndex eventIndex, EventIndex blockingEventIndex, CallStackIndex stackIndex)
+        internal bool ReplaceStackForEvent(EventIndex eventIndex, EventIndex blockingEventIndex, CallStackIndex previousStackIndex, CallStackIndex stackIndex)
         {
+            bool replaced = false;
             for (int i = eventsToStacks.Count - 1; 0 <= i; --i)
             {
-                if (eventsToStacks[i].EventIndex == eventIndex)
+                if (eventsToStacks[i].EventIndex == eventIndex && eventsToStacks[i].CallStackIndex == previousStackIndex)
                 {
                     eventsToStacks[i] = new EventsToStackIndex(eventIndex, stackIndex);
+                    replaced = true;
                     break;
                 }
             }
-            if (blockingEventIndex != EventIndex.Invalid)
+            if (replaced && blockingEventIndex != EventIndex.Invalid)
             {
                 for (int i = cswitchBlockingEventsToStacks.Count - 1; 0 <= i; --i)
                 {
-                    if (cswitchBlockingEventsToStacks[i].EventIndex == blockingEventIndex)
+                    if (cswitchBlockingEventsToStacks[i].EventIndex == blockingEventIndex &&
+                        cswitchBlockingEventsToStacks[i].CallStackIndex == previousStackIndex)
                     {
                         cswitchBlockingEventsToStacks[i] = new EventsToStackIndex(blockingEventIndex, stackIndex);
                         break;
@@ -4642,6 +4677,19 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
             }
             // Not found: in real time sessions the table is periodically flushed, in which case there is nothing to update.
+            return replaced;
+        }
+
+        internal bool HasStackForEvent(EventIndex eventIndex, CallStackIndex stackIndex)
+        {
+            for (int i = eventsToStacks.Count - 1; i >= 0; --i)
+            {
+                if (eventsToStacks[i].EventIndex == eventIndex && eventsToStacks[i].CallStackIndex == stackIndex)
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         internal void ReplaceEventCodeAddress(int index, TraceProcess process, HashSet<CodeAddressIndex> taken)
@@ -7023,7 +7071,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     }
                 }
             }
-            MaterializeUniversalModules();
             for (int i = 0; i < modules.Count; i++)
             {
                 TraceLoadedModule module = modules[i];
@@ -7087,7 +7134,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 dataFileName = data.FileName;
             }
 
-            TraceLoadedModule module = FindModuleAndIndexContainingAddress(data.ImageBase, data.TimeStampQPC, out index);
+            TraceLoadedModule module = FindModuleAndIndexContainingAddress(data.ImageBase, data.TimeStampQPC, out index, true);
             if (module == null)
             {
                 // We need to make a new module
@@ -7469,6 +7516,9 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             return FindModuleAndIndexContainingAddress(address, timeQPC, out index, false);
         }
 
+        internal TraceLoadedModule GetLegacyModuleContainingAddress(Address address, long timeQPC) =>
+            FindModuleAndIndexContainingAddress(address, timeQPC, out _, true);
+
         internal TraceLoadedModule GetLiveModuleContainingAddress(Address address)
         {
             if (universalMappings != null && process.endTimeQPC == long.MaxValue)
@@ -7682,6 +7732,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         {
             if (module != null)
             {
+                module.ModuleFile.isUniversal = true;
                 if (universalModuleRecords == null)
                 {
                     universalModuleRecords = new HashSet<TraceLoadedModule>();
@@ -11178,7 +11229,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         {
             if (nativePath == null)
             {
-                return CreateModuleFile(null, imageBase);
+                return CreateModuleFile(null, imageBase, true);
             }
             if (universalModuleFiles == null)
             {
@@ -11192,21 +11243,22 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             var key = ((ulong)imageBase, metadataId);
             if (!files.TryGetValue(key, out var moduleFile))
             {
-                moduleFile = CreateModuleFile(nativePath, imageBase);
+                moduleFile = CreateModuleFile(nativePath, imageBase, true);
                 files.Add(key, moduleFile);
             }
             return moduleFile;
         }
 
-        private TraceModuleFile CreateModuleFile(string nativePath, Address imageBase)
+        private TraceModuleFile CreateModuleFile(string nativePath, Address imageBase, bool isUniversal = false)
         {
-            if (nativePath != null)
+            if (nativePath != null && !isUniversal)
             {
                 EnsureModuleFilesByName();
             }
             var moduleFile = new TraceModuleFile(nativePath, imageBase, (ModuleFileIndex)moduleFiles.Count);
+            moduleFile.isUniversal = isUniversal;
             moduleFiles.Add(moduleFile);
-            if (nativePath != null)
+            if (nativePath != null && !isUniversal)
             {
                 if (moduleFilesByName.TryGetValue(nativePath, out TraceModuleFile previous))
                 {
@@ -11249,7 +11301,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     var moduleFile = moduleFiles[i];
                     Debug.Assert(moduleFile.next == null);
 
-                    if (string.IsNullOrEmpty(moduleFile.fileName))
+                    if (string.IsNullOrEmpty(moduleFile.fileName) || moduleFile.isUniversal)
                     {
                         continue;
                     }
@@ -11259,10 +11311,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     {
                         moduleFile.next = collision;
                     }
-                    else
-                    {
-                        moduleFilesByName.Add(moduleFile.fileName, moduleFile);
-                    }
+                    moduleFilesByName[moduleFile.fileName] = moduleFile;
                 }
             }
         }
@@ -11570,6 +11619,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         internal string name;
         private ModuleFileIndex moduleFileIndex;
         internal TraceModuleFile next;          // Chain of modules that have the same path (But different image bases)
+        internal bool isUniversal;             // Reconstructed from the Universal module records when reading ETLX.
 
         internal string fileVersion;
         internal string productName;

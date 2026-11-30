@@ -65,6 +65,17 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                         _pendingExits++;
                     }
                     state.PendingExitQPC = data.TimeStampQPC;
+                    if (traceLog.IsRealTime)
+                    {
+                        foreach (CodeAddressIndex index in process.unresolvedCodeAddresses)
+                        {
+                            MappingGeneration owner = state.FindNewestGenerationContaining(traceLog.CodeAddresses.Address(index));
+                            if (owner?.ModuleFile != null)
+                            {
+                                traceLog.CodeAddresses.codeAddresses.UnderlyingArray[(int)index].SetModuleFileIndex(owner.ModuleFile);
+                            }
+                        }
+                    }
                     process.UniversalProcessStop(data);
                 }
             };
@@ -324,6 +335,54 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             state.RecentAddresses.Add(index);
         }
 
+        internal void OnNativeModuleLoad(TraceLog traceLog, TraceProcess process, ulong start, ulong end, long timeStampQPC)
+        {
+            if (!_mappingStates.TryGetValue(process, out ProcessMappingState state))
+            {
+                return;
+            }
+            CompleteExitBefore(traceLog, process, state, timeStampQPC);
+            foreach (MappingGeneration generation in state.Generations)
+            {
+                if (start <= generation.EndAddress && generation.StartAddress <= end)
+                {
+                    SeparateCodeAddressesForMappingChange(traceLog, process, state, start, end, timeStampQPC);
+                    break;
+                }
+            }
+        }
+
+        internal void OnIncompleteStackFragment(TraceLog traceLog, TraceLog.IncompleteStack stack)
+        {
+            TraceProcess process = stack.Thread.Process;
+            bool sawProcess = false, sawKernel = false;
+            foreach (CodeAddressIndex index in stack.KernelStackFrames)
+            {
+                TraceProcess owner = traceLog.CodeAddresses.ProcessForAddress(process, traceLog.CodeAddresses.Address(index));
+                bool isKernel = owner != process;
+                if (isKernel ? sawKernel : sawProcess)
+                {
+                    continue;
+                }
+                if (isKernel) { sawKernel = true; }
+                else { sawProcess = true; }
+                ProcessMappingState state = GetOrCreateMappingState(owner);
+                if (stack.EventTimeStampQPC > state.RecentIncompleteStacksQPC)
+                {
+                    state.RecentIncompleteStacks.Clear();
+                    state.RecentIncompleteStacksQPC = stack.EventTimeStampQPC;
+                }
+                if (stack.EventTimeStampQPC == state.RecentIncompleteStacksQPC)
+                {
+                    state.RecentIncompleteStacks.Add(new PendingStack(stack));
+                }
+                if (sawProcess && sawKernel)
+                {
+                    break;
+                }
+            }
+        }
+
         internal void BeforeEvent(TraceLog traceLog, TraceEvent data)
         {
             if (_pendingExits == 0)
@@ -372,6 +431,8 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 state.RecentStacksQPC = long.MinValue;
                 state.RecentAddresses.Clear();
                 state.RecentAddressesQPC = long.MinValue;
+                state.RecentIncompleteStacks.Clear();
+                state.RecentIncompleteStacksQPC = long.MinValue;
             }
         }
 
@@ -394,10 +455,22 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 MappingGeneration owner = state.FindNewestGenerationContaining(traceLog.CodeAddresses.Address(codeAddressIndex));
                 if (owner != null)
                 {
-                    owner.CodeAddresses.Add(codeAddressIndex);
-                    if (traceLog.IsRealTime && owner.ModuleFile != null)
+                    if (!traceLog.IsRealTime)
+                    {
+                        owner.CodeAddresses.Add(codeAddressIndex);
+                    }
+                    else if (owner.ModuleFile != null)
                     {
                         traceLog.CodeAddresses.codeAddresses.UnderlyingArray[(int)codeAddressIndex].SetModuleFileIndex(owner.ModuleFile);
+                    }
+                }
+                else
+                {
+                    TraceLoadedModule native = process.LoadedModules.GetLegacyModuleContainingAddress(
+                        traceLog.CodeAddresses.Address(codeAddressIndex), mappingTimeStampQPC);
+                    if (native != null)
+                    {
+                        traceLog.CodeAddresses.codeAddresses.UnderlyingArray[(int)codeAddressIndex].SetModuleFileIndex(native.ModuleFile);
                     }
                 }
             }
@@ -412,12 +485,27 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                     for (int i = 0; i < state.RecentStacks.Count; i++)
                     {
                         RecentStack recent = state.RecentStacks[i];
+                        bool affected = false;
+                        for (CallStackIndex cur = recent.StackIndex; cur >= 0; cur = traceLog.CallStacks.Caller(cur))
+                        {
+                            if (takenSet.Contains(traceLog.CallStacks.CodeAddressIndex(cur)))
+                            {
+                                affected = true;
+                                break;
+                            }
+                        }
+                        if (!affected || !traceLog.HasStackForEvent(recent.EventIndex, recent.StackIndex))
+                        {
+                            continue;
+                        }
                         CallStackIndex newStack = traceLog.CallStacks.ReplaceTakenCodeAddresses(recent.StackIndex, process, takenSet);
                         if (newStack != recent.StackIndex)
                         {
-                            traceLog.ReplaceStackForEvent(recent.EventIndex, recent.BlockingEventIndex, newStack);
-                            recent.StackIndex = newStack;
-                            state.RecentStacks[i] = recent;
+                            if (traceLog.ReplaceStackForEvent(recent.EventIndex, recent.BlockingEventIndex, recent.StackIndex, newStack))
+                            {
+                                recent.StackIndex = newStack;
+                                state.RecentStacks[i] = recent;
+                            }
                         }
                     }
                 }
@@ -426,6 +514,17 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                     foreach (int index in state.RecentAddresses)
                     {
                         traceLog.ReplaceEventCodeAddress(index, process, takenSet);
+                    }
+                }
+                if (mappingTimeStampQPC <= state.RecentIncompleteStacksQPC)
+                {
+                    foreach (PendingStack pending in state.RecentIncompleteStacks)
+                    {
+                        if (!pending.Stack.IsDead && pending.Stack.EventIndex == pending.EventIndex &&
+                            pending.Stack.EventTimeStampQPC == pending.TimeStampQPC)
+                        {
+                            pending.Stack.ReplaceTakenKernelFrames(traceLog, process, takenSet);
+                        }
                     }
                 }
             }
@@ -450,6 +549,8 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
         {
             public MappingGeneration(ulong startAddress, ulong endAddress)
             {
+                StartAddress = startAddress;
+                EndAddress = endAddress;
                 if (startAddress <= endAddress)
                 {
                     LiveRanges.Add(new KeyValuePair<ulong, ulong>(startAddress, endAddress));
@@ -494,6 +595,8 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             }
 
             public TraceModuleFile ModuleFile;              // Null for jitted code mappings.
+            public readonly ulong StartAddress;
+            public readonly ulong EndAddress;
             public TraceLoadedModules.UniversalMappingLifetime ModuleLifetime;
             public readonly List<CodeAddressIndex> CodeAddresses = new List<CodeAddressIndex>();
             public readonly List<KeyValuePair<ulong, ulong>> LiveRanges = new List<KeyValuePair<ulong, ulong>>();
@@ -528,6 +631,20 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
         {
             public SharedRecentStack(CallStackIndex stackIndex) { StackIndex = stackIndex; }
             public CallStackIndex StackIndex;
+        }
+
+        private readonly struct PendingStack
+        {
+            public PendingStack(TraceLog.IncompleteStack stack)
+            {
+                Stack = stack;
+                EventIndex = stack.EventIndex;
+                TimeStampQPC = stack.EventTimeStampQPC;
+            }
+
+            public readonly TraceLog.IncompleteStack Stack;
+            public readonly EventIndex EventIndex;
+            public readonly long TimeStampQPC;
         }
 
         private struct MappingBoundary
@@ -565,6 +682,8 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             public readonly List<RecentStack> RecentStacks = new List<RecentStack>();    // Stacks of events at RecentStacksQPC.
             public long RecentAddressesQPC = long.MinValue;
             public readonly List<int> RecentAddresses = new List<int>();
+            public long RecentIncompleteStacksQPC = long.MinValue;
+            public readonly List<PendingStack> RecentIncompleteStacks = new List<PendingStack>();
         }
 
         /// <summary>
