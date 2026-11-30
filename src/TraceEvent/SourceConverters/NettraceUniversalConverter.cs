@@ -14,6 +14,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
         private List<KeyValuePair<TraceProcess, ProcessSymbolTraceData>> _dynamicSymbols = new List<KeyValuePair<TraceProcess, ProcessSymbolTraceData>>();
         private Dictionary<ulong, ProcessMappingMetadataTraceData> _mappingMetadata = new Dictionary<ulong, ProcessMappingMetadataTraceData>();
         private Dictionary<TraceProcess, ProcessMappingState> _mappingStates = new Dictionary<TraceProcess, ProcessMappingState>();
+        private int _pendingExits;
 
         internal NettraceUniversalConverter()
         {
@@ -44,8 +45,12 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             };
             universalSystemParser.ProcessCreate += delegate (ProcessCreateTraceData data)
             {
-                TraceProcess process = traceLog.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC, isProcessStartEvent: true);
-                process.UniversalProcessStart(data);
+                lock (traceLog.UniversalMappingSyncRoot)
+                {
+                    BeforeEvent(traceLog, data);
+                    TraceProcess process = traceLog.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC, isProcessStartEvent: true);
+                    process.UniversalProcessStart(data);
+                }
             };
             universalSystemParser.ProcessExit += delegate (EmptyTraceData data)
             {
@@ -53,15 +58,16 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 {
                     TraceProcess process = traceLog.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
                     ProcessMappingState state = GetOrCreateMappingState(process);
-                    // Exit follows samples at its timestamp, unlike a mapping transition.
+                    CompleteExitBefore(traceLog, process, state, data.TimeStampQPC);
+                    // Retain ownership until events at the exit timestamp have been processed.
+                    if (state.PendingExitQPC == long.MaxValue)
+                    {
+                        _pendingExits++;
+                    }
+                    state.PendingExitQPC = data.TimeStampQPC;
                     foreach (MappingGeneration generation in state.Generations)
                     {
-                        foreach (KeyValuePair<ulong, ulong> range in generation.LiveRanges)
-                        {
-                            SeparateCodeAddressesForMappingChange(traceLog, process, state, range.Key, range.Value, data.TimeStampQPC, false);
-                        }
                         generation.ModuleLifetime.Unload(0, ulong.MaxValue, data.TimeStampQPC, afterSamples: true);
-                        generation.LiveRanges.Clear();
                     }
                     process.UniversalProcessStop(data);
                 }
@@ -72,6 +78,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 {
                     TraceProcess process = traceLog.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
                     ProcessMappingState state = GetOrCreateMappingState(process);
+                    CompleteExitBefore(traceLog, process, state, data.TimeStampQPC);
                     MappingGeneration generation = new MappingGeneration(data.StartAddress, data.EndAddress);
 
                     // Code addresses seen so far in the range were seen before this mapping was loaded, so they belong to
@@ -108,6 +115,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                     {
                         return;
                     }
+                    CompleteExitBefore(traceLog, process, state, data.TimeStampQPC);
                     // Preserve the old ownership before removing any live pieces. Other mappings,
                     // including overlays, remain live and are not unloaded by this event.
                     foreach (KeyValuePair<ulong, ulong> range in generation.LiveRanges)
@@ -148,34 +156,95 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             foreach (KeyValuePair<TraceProcess, ProcessMappingState> processState in _mappingStates)
             {
                 ProcessMappingState state = processState.Value;
+                CompleteExit(traceLog, processState.Key, state);
                 if (state.Generations.Count == 0)
                 {
                     continue;
                 }
-                var taken = new List<CodeAddressIndex>();
-                for (int i = state.Generations.Count - 1; 0 <= i; --i)
-                {
-                    MappingGeneration generation = state.Generations[i];
-                    foreach (KeyValuePair<ulong, ulong> range in generation.LiveRanges)
-                    {
-                        taken.Clear();
-                        traceLog.CodeAddresses.TakeUnresolvedCodeAddressesInRange(processState.Key, range.Key, range.Value, taken);
-                        generation.CodeAddresses.AddRange(taken);
-                    }
-                }
-
-                // Do not let final module fallback attach gaps to an unloaded Universal module.
-                // Addresses outside Universal mappings must remain available to native module resolution.
-                foreach (MappingGeneration generation in state.Generations)
-                {
-                    taken.Clear();
-                    traceLog.CodeAddresses.TakeUnresolvedCodeAddressesInRange(processState.Key, generation.StartAddress, generation.EndAddress, taken);
-                }
+                CaptureRemainingCodeAddresses(traceLog, processState.Key, state);
                 foreach (MappingGeneration generation in state.Generations)
                 {
                     generation.CodeAddresses.Sort((x, y) => traceLog.CodeAddresses.Address(x).CompareTo(traceLog.CodeAddresses.Address(y)));
                 }
             }
+        }
+
+        private static void CaptureRemainingCodeAddresses(TraceLog traceLog, TraceProcess process, ProcessMappingState state)
+        {
+            if (process.codeAddressesInProcess == null || process.unresolvedCodeAddresses.Count == 0)
+            {
+                return;
+            }
+
+            // Sweep sorted addresses through both live and historical inclusive ranges.
+            // The highest active generation is the visible overlay.
+            var boundaries = new List<MappingBoundary>();
+            for (int i = 0; i < state.Generations.Count; i++)
+            {
+                MappingGeneration generation = state.Generations[i];
+                if (generation.StartAddress <= generation.EndAddress)
+                {
+                    boundaries.Add(new MappingBoundary(generation.StartAddress, false, -1));
+                    boundaries.Add(new MappingBoundary(generation.EndAddress, true, -1));
+                }
+                foreach (KeyValuePair<ulong, ulong> range in generation.LiveRanges)
+                {
+                    boundaries.Add(new MappingBoundary(range.Key, false, i));
+                    boundaries.Add(new MappingBoundary(range.Value, true, i));
+                }
+            }
+            boundaries.Sort((x, y) =>
+            {
+                int comparison = x.Address.CompareTo(y.Address);
+                return comparison != 0 ? comparison : x.IsEnd.CompareTo(y.IsEnd);
+            });
+
+            process.unresolvedCodeAddresses.Sort((x, y) =>
+                traceLog.CodeAddresses.Address(x).CompareTo(traceLog.CodeAddresses.Address(y)));
+            process.unresolvedCodeAddressesIsSorted = true;
+            var activeGenerations = new SortedSet<int>();
+            int historicalRanges = 0;
+            int boundaryIndex = 0;
+            int keep = 0;
+            for (int i = 0; i < process.unresolvedCodeAddresses.Count; i++)
+            {
+                CodeAddressIndex index = process.unresolvedCodeAddresses[i];
+                ulong address = traceLog.CodeAddresses.Address(index);
+                while (boundaryIndex < boundaries.Count &&
+                    (boundaries[boundaryIndex].Address < address ||
+                     (boundaries[boundaryIndex].Address == address && !boundaries[boundaryIndex].IsEnd)))
+                {
+                    MappingBoundary boundary = boundaries[boundaryIndex++];
+                    if (boundary.GenerationIndex < 0)
+                    {
+                        historicalRanges += boundary.IsEnd ? -1 : 1;
+                    }
+                    else if (boundary.IsEnd)
+                    {
+                        activeGenerations.Remove(boundary.GenerationIndex);
+                    }
+                    else
+                    {
+                        activeGenerations.Add(boundary.GenerationIndex);
+                    }
+                }
+
+                if (activeGenerations.Count != 0)
+                {
+                    state.Generations[activeGenerations.Max].CodeAddresses.Add(index);
+                    process.codeAddressesInProcess.Remove(address);
+                }
+                else if (historicalRanges != 0)
+                {
+                    // A gap must not fall back to an unloaded Universal module.
+                    process.codeAddressesInProcess.Remove(address);
+                }
+                else
+                {
+                    process.unresolvedCodeAddresses[keep++] = index;
+                }
+            }
+            process.unresolvedCodeAddresses.Count = keep;
         }
 
         public void AfterProcess(TraceLog traceLog)
@@ -247,6 +316,45 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 state.RecentAddressesQPC = timeStampQPC;
             }
             state.RecentAddresses.Add(index);
+        }
+
+        internal void BeforeEvent(TraceLog traceLog, TraceEvent data)
+        {
+            if (_pendingExits == 0)
+            {
+                return;
+            }
+            TraceProcess process = traceLog.Processes.GetProcess(data.ProcessID, data.TimeStampQPC);
+            if (process != null && _mappingStates.TryGetValue(process, out ProcessMappingState state))
+            {
+                CompleteExitBefore(traceLog, process, state, data.TimeStampQPC);
+            }
+        }
+
+        private void CompleteExitBefore(TraceLog traceLog, TraceProcess process, ProcessMappingState state, long timeStampQPC)
+        {
+            if (state.PendingExitQPC < timeStampQPC)
+            {
+                CompleteExit(traceLog, process, state);
+            }
+        }
+
+        private void CompleteExit(TraceLog traceLog, TraceProcess process, ProcessMappingState state)
+        {
+            if (state.PendingExitQPC == long.MaxValue)
+            {
+                return;
+            }
+            foreach (MappingGeneration generation in state.Generations)
+            {
+                foreach (KeyValuePair<ulong, ulong> range in generation.LiveRanges)
+                {
+                    SeparateCodeAddressesForMappingChange(traceLog, process, state, range.Key, range.Value, state.PendingExitQPC, false);
+                }
+                generation.LiveRanges.Clear();
+            }
+            state.PendingExitQPC = long.MaxValue;
+            _pendingExits--;
         }
 
         internal void ClearRecentStacks()
@@ -394,6 +502,20 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             public readonly CallStackIndex StackIndex;
         }
 
+        private struct MappingBoundary
+        {
+            public MappingBoundary(ulong address, bool isEnd, int generationIndex)
+            {
+                Address = address;
+                IsEnd = isEnd;
+                GenerationIndex = generationIndex;
+            }
+
+            public readonly ulong Address;
+            public readonly bool IsEnd;
+            public readonly int GenerationIndex;
+        }
+
         private sealed class ProcessMappingState
         {
             public MappingGeneration FindNewestGenerationContaining(ulong address)
@@ -410,6 +532,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
 
             public readonly List<MappingGeneration> Generations = new List<MappingGeneration>();     // In event order.
             public readonly Dictionary<ulong, MappingGeneration> GenerationsById = new Dictionary<ulong, MappingGeneration>();
+            public long PendingExitQPC = long.MaxValue;
             public long RecentStacksQPC = long.MinValue;
             public readonly List<RecentStack> RecentStacks = new List<RecentStack>();    // Stacks of events at RecentStacksQPC.
             public long RecentAddressesQPC = long.MinValue;

@@ -817,6 +817,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             // is modified by this code as well as code in FlushRealTimeEvents.
             lock (realTimeQueue)
             {
+                universalConverter?.BeforeEvent(this, data);
                 // we delay things so we have a chance to match up stacks.
 
                 // if (!removeFromStream && data.Opcode != TraceEventOpcode.DataCollectionStart && data.ProcessID != 0 && data.ProviderGuid != ClrRundownTraceEventParser.ProviderGuid)
@@ -2314,6 +2315,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 lastQPCEventTime = data.TimeStampQPC;
+
+                universalConverter?.BeforeEvent(this, data);
 
                 // Update the counts
                 var countForEvent = stats.GetEventCounts(data);
@@ -6974,7 +6977,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             {
                 for (int i = universalMappings.Count - 1; i >= 0; --i)
                 {
-                    if (universalMappings[i].Contains(address, timeQPC))
+                    if (universalMappings[i].Contains(address, timeRelativeMSec, process.Log))
                     {
                         return universalMappings[i].Module;
                     }
@@ -6990,12 +6993,24 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         public TraceLoadedModule GetLoadedModule(string fileName, double timeRelativeMSec)
         {
-            return GetLoadedModule(fileName, process.Log.RelativeMSecToQPC(timeRelativeMSec));
+            if (universalMappings != null)
+            {
+                for (int i = universalMappings.Count - 1; i >= 0; --i)
+                {
+                    var mapping = universalMappings[i];
+                    if (mapping.Module != null && string.Equals(mapping.Module.FilePath, fileName, StringComparison.OrdinalIgnoreCase) &&
+                        mapping.IsLive(timeRelativeMSec, process.Log))
+                    {
+                        return mapping.Module;
+                    }
+                }
+            }
+            return GetLoadedModuleAtTime(fileName, process.Log.RelativeMSecToQPC(timeRelativeMSec), false);
         }
 
-        private TraceLoadedModule GetLoadedModuleAtTime(string fileName, long timeQPC)
+        private TraceLoadedModule GetLoadedModuleAtTime(string fileName, long timeQPC, bool includeUniversal = true)
         {
-            if (universalMappings != null)
+            if (includeUniversal && universalMappings != null)
             {
                 for (int i = universalMappings.Count - 1; i >= 0; --i)
                 {
@@ -7574,7 +7589,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             var mapping = new UniversalMappingLifetime(module, managedModule);
             if (start <= end)
             {
-                mapping.Segments.Add(new UniversalMappingSegment(start, end, timeQPC, long.MaxValue, false));
+                mapping.AddSegment(new UniversalMappingSegment(start, end, timeQPC, long.MaxValue, false));
             }
             universalMappings.Add(mapping);
             RememberUniversalModule(module);
@@ -7637,6 +7652,39 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 return false;
             }
 
+            internal bool Contains(Address address, double timeRelativeMSec, TraceLog log)
+            {
+                foreach (var segment in Segments)
+                {
+                    if (segment.Start <= address && address <= segment.End && segment.IsLive(timeRelativeMSec, log))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            internal bool IsLive(double timeRelativeMSec, TraceLog log)
+            {
+                foreach (var segment in Segments)
+                {
+                    if (segment.IsLive(timeRelativeMSec, log))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            internal void AddSegment(UniversalMappingSegment segment)
+            {
+                if (segment.EndTimeQPC == long.MaxValue)
+                {
+                    liveSegments.Add(Segments.Count);
+                }
+                Segments.Add(segment);
+            }
+
             internal void Unload(Address start, Address end, long timeQPC, bool afterSamples = false)
             {
                 if (end < start)
@@ -7645,35 +7693,31 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 // Close each intersecting live segment and carry its surviving pieces forward.
-                int count = Segments.Count;
                 bool changed = false;
-                for (int i = 0; i < count; i++)
+                for (int i = liveSegments.Count - 1; i >= 0; i--)
                 {
-                    var segment = Segments[i];
-                    if (segment.EndTimeQPC != long.MaxValue || end < segment.Start || segment.End < start)
+                    int index = liveSegments[i];
+                    var segment = Segments[index];
+                    if (end < segment.Start || segment.End < start)
                     {
                         continue;
                     }
                     changed = true;
                     segment.EndTimeQPC = timeQPC;
                     segment.EndAfterSamples = afterSamples;
-                    Segments[i] = segment;
+                    Segments[index] = segment;
+                    liveSegments.RemoveAt(i);
                     if (segment.Start < start)
                     {
-                        Segments.Add(new UniversalMappingSegment(segment.Start, start - 1, timeQPC, long.MaxValue, false));
+                        AddSegment(new UniversalMappingSegment(segment.Start, start - 1, timeQPC, long.MaxValue, false));
                     }
                     if (end < segment.End)
                     {
-                        Segments.Add(new UniversalMappingSegment(end + 1, segment.End, timeQPC, long.MaxValue, false));
+                        AddSegment(new UniversalMappingSegment(end + 1, segment.End, timeQPC, long.MaxValue, false));
                     }
                 }
 
-                bool anyLive = false;
-                foreach (var segment in Segments)
-                {
-                    anyLive |= segment.EndTimeQPC == long.MaxValue;
-                }
-                if (changed && !anyLive)
+                if (changed && liveSegments.Count == 0)
                 {
                     if (Module != null) { Module.unloadTimeQPC = timeQPC; }
                     if (ManagedModule != null) { ManagedModule.unloadTimeQPC = timeQPC; }
@@ -7683,6 +7727,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             internal readonly TraceLoadedModule Module;
             internal readonly TraceManagedModule ManagedModule;
             internal readonly List<UniversalMappingSegment> Segments = new List<UniversalMappingSegment>();
+            private readonly List<int> liveSegments = new List<int>();
         }
 
         internal struct UniversalMappingSegment
@@ -7698,6 +7743,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
             internal bool IsLive(long timeQPC) =>
                 StartTimeQPC <= timeQPC && (timeQPC < EndTimeQPC || (EndAfterSamples && timeQPC == EndTimeQPC));
+
+            internal bool IsLive(double timeRelativeMSec, TraceLog log)
+            {
+                double start = log.QPCTimeToRelMSec(StartTimeQPC);
+                double end = log.QPCTimeToRelMSec(EndTimeQPC);
+                return start <= timeRelativeMSec && (timeRelativeMSec < end || (EndAfterSamples && timeRelativeMSec == end));
+            }
 
             internal Address Start;
             internal Address End;
@@ -7789,7 +7841,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         {
                             throw new InvalidDataException("Invalid Universal mapping segment.");
                         }
-                        mapping.Segments.Add(new UniversalMappingSegment(unchecked((ulong)start), unchecked((ulong)end),
+                        mapping.AddSegment(new UniversalMappingSegment(unchecked((ulong)start), unchecked((ulong)end),
                             startTime, endTime, endAfterSamples));
                     }
                     universalMappings.Add(mapping);

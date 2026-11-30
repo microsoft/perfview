@@ -123,6 +123,86 @@ namespace TraceEventTests
             AssertSample(samples, 30, 400, ulong.MaxValue, null, "");
         }
 
+        [Fact]
+        public void BufferedSampleAtSortedProcessExitRetainsMapping()
+        {
+            var samples = GetLeafFrames(BuildLifecycleNettrace(true, sortedExit: true));
+            AssertSample(samples, ReusePid, 800, Base + 0x40, "D");
+            AssertSample(samples, ReusePid, 850, Base + 0x40, null, "");
+        }
+
+        [Fact]
+        public void SameTimestampLoadPrecedesItsPartialAndFullUnloads()
+        {
+            var samples = GetLeafFrames(BuildLifecycleNettrace(true, includeSameTimeUnloads: true));
+            AssertSample(samples, ReusePid, 675, Base + 0x40, "same-tick");
+            AssertSample(samples, ReusePid, 675, Base + 0x50, "replacement");
+            AssertSample(samples, ReusePid, 675, Base + 0x80, "replacement");
+        }
+
+        [Fact]
+        public void RepeatedPartialUnloadsRetainHistoricalSegments()
+        {
+            var lifetime = new TraceLoadedModules.UniversalMappingLifetime(null, null);
+            lifetime.AddSegment(new TraceLoadedModules.UniversalMappingSegment(0, 32, 1, long.MaxValue, false));
+            for (int i = 0; i < 32; i++)
+            {
+                lifetime.Unload((ulong)i, (ulong)i, i + 2);
+                Assert.True(lifetime.Contains((ulong)i, i + 1));
+                Assert.False(lifetime.Contains((ulong)i, i + 2));
+                Assert.True(lifetime.Contains((ulong)i + 1, i + 2));
+            }
+            lifetime.Unload(32, 32, 34);
+            Assert.False(lifetime.IsLive(34));
+            Assert.True(lifetime.Contains(0, 1));
+        }
+
+        [Fact]
+        public void FinalCaptureUsesNewestLiveMappingAtInclusiveBoundaries()
+        {
+            var samples = GetLeafFrames(BuildLifecycleNettrace(true, includeFinalOverlays: true));
+            AssertSample(samples, OtherPid, 960, Base, "other-process");
+            AssertSample(samples, OtherPid, 960, Base + 0x40, "early-overlay");
+            AssertSample(samples, OtherPid, 960, Base + 0x50, "early-overlay");
+            AssertSample(samples, OtherPid, 960, Base + 0x5f, "late-overlay");
+            AssertSample(samples, OtherPid, 960, Base + 0x80, "late-overlay");
+        }
+
+        [Fact]
+        public void ModuleQueriesUseEventTimesAtNonIntegralTickBoundaries()
+        {
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(true, distinctModules: true, highFrequency: true)))
+            using (var source = new EventPipeEventSource(stream))
+            using (var etlx = new MemoryStream())
+            {
+                TraceLog.CreateFromEventPipeEventSources(source,
+                    new IOStreamStreamWriter(etlx, SerializationSettings.Default, leaveOpen: true), null);
+                etlx.Position = 0;
+                using (var log = new TraceLog(etlx))
+                {
+                    var process = log.Processes.GetProcess(ReusePid, 4259841L);
+                    var modules = process.LoadedModules;
+                    double transition = double.NaN;
+                    foreach (TraceEvent data in log.Events)
+                    {
+                        if (data.ProcessID == ReusePid && data.TimeStampQPC == 4259841L)
+                        {
+                            transition = data.TimeStampRelativeMSec;
+                            break;
+                        }
+                    }
+                    Assert.False(double.IsNaN(transition));
+                    double before = log.QPCTimeToRelMSec(4259840L);
+                    double unload = log.QPCTimeToRelMSec(400L * 14199 + 141);
+                    Assert.Equal("old.so", modules.GetModuleContainingAddress(Base + 0x40, before).FilePath);
+                    Assert.Equal("new.so", modules.GetModuleContainingAddress(Base + 0x40, transition).FilePath);
+                    Assert.NotNull(modules.GetLoadedModule("new.so", transition));
+                    Assert.Null(modules.GetLoadedModule("new.so", before));
+                    Assert.Equal("old.so", modules.GetModuleContainingAddress(Base + 0x50, unload).FilePath);
+                }
+            }
+        }
+
         /// <summary>
         /// Readers that ignore stable event ID 6 keep mappings and can incorrectly retain unloaded symbols.
         /// </summary>
@@ -363,12 +443,11 @@ namespace TraceEventTests
                 var converter = new NettraceUniversalConverter();
                 converter.BeforeProcess(log, source);
                 var parser = new UniversalSystemTraceEventParser(source);
-                parser.ProcessCreate += _ => started.Set();
                 parser.ProcessMapping += _ => mapped.Set();
                 Task processing;
                 lock (log.UniversalMappingSyncRoot)
                 {
-                    processing = Task.Run(() => source.Process());
+                    processing = Task.Run(() => { started.Set(); source.Process(); });
                     Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
                     Assert.False(mapped.Wait(TimeSpan.FromMilliseconds(250)));
                     converter.ClearRecentStacks();
@@ -439,7 +518,8 @@ namespace TraceEventTests
 
         private static byte[] BuildLifecycleNettrace(bool mappingFirst, bool includeUnloads = true, bool includeNewProcessSymbols = true,
             bool distinctModules = false, bool includeClrMethod = false, bool includeAddressEvents = false,
-            bool includeNativeSample = false, bool includeSeparateStack = false)
+            bool includeNativeSample = false, bool includeSeparateStack = false, bool sortedExit = false, bool highFrequency = false,
+            bool includeSameTimeUnloads = false, bool includeFinalOverlays = false)
         {
             const int unloadMetadataId = 5;
             const int exitMetadataId = 6;
@@ -447,7 +527,7 @@ namespace TraceEventTests
             const int addressMetadataId = 8;
             const int stackWalkMetadataId = 10;
             var writer = new TimeScopedEventPipeWriter();
-            writer.WriteHeadersWithNonZeroSyncTime();
+            writer.WriteHeadersWithNonZeroSyncTime(highFrequency ? 1000000000 : 1000);
             writer.WriteMetadataBlock(
                 new EventMetadata(ProcessCreateMetadataId, "Universal.System", "ProcessCreate", 1) { ProviderId = UniversalSystemProviderGuid },
                 new EventMetadata(ProcessMappingMetadataId, "Universal.System", "ProcessMapping", 3) { ProviderId = UniversalSystemProviderGuid },
@@ -483,14 +563,15 @@ namespace TraceEventTests
             var sequenceNumbers = new Dictionary<long, int>();
             writer.WriteEventBlock(w =>
             {
-                void Emit(long thread, int metadata, long time, int stack, Action<BinaryWriter> payload)
+                void Emit(long thread, int metadata, long time, int stack, Action<BinaryWriter> payload, bool sorted = false)
                 {
                     sequenceNumbers.TryGetValue(thread, out int sequence);
                     sequenceNumbers[thread] = ++sequence;
                     w.WriteEventBlob(new WriteEventOptions
                     {
                         MetadataId = metadata, ThreadIndexOrId = thread, CaptureThreadIndexOrId = thread,
-                        SequenceNumber = sequence, StackId = stack, Timestamp = time,
+                        SequenceNumber = sequence, StackId = stack,
+                        Timestamp = highFrequency ? time * 14199 + 141 : time, IsSorted = sorted,
                     }, payload);
                 }
                 void Sample(long thread, long time, params ulong[] values)
@@ -604,6 +685,15 @@ namespace TraceEventTests
                         Map(1, 650, 5, Base, Base + 0xff, "replacement");
                     },
                     () => Sample(1, 650, Base + 0x40));
+                if (includeSameTimeUnloads)
+                {
+                    Map(1, 675, 6, Base + 0x40, Base + 0x7f, "same-tick");
+                    Unload(1, 675, 6, Base + 0x50, Base + 0x5f);
+                    Map(1, 675, 7, Base + 0x80, Base + 0xff, "removed");
+                    Unload(1, 675, 7, Base + 0x80, Base + 0xff);
+                    Sample(1, 675, Base + 0x40, Base + 0x50, Base + 0x80);
+                    Unload(1, 700, 6, Base, Base + 0xff);
+                }
                 AtTime(() => Unload(1, 700, 5, Base, Base + 0xff),
                     () => Sample(1, 700, Base + 0x40));
                 Map(1, 750, 4, Base, Base + 0xff, "D");
@@ -618,7 +708,7 @@ namespace TraceEventTests
                     });
                 }
                 Sample(1, 800, Base + 0x40);
-                Emit(1, exitMetadataId, 800, 0, bw => { });
+                Emit(1, exitMetadataId, 800, 0, bw => { }, sortedExit);
                 Sample(1, 850, Base + 0x40);
                 Emit(4, ProcessCreateMetadataId, 900, 0, bw => WriteProcessCreatePayload(bw, "new"));
                 Map(4, 900, 1, Base, Base + 0xff, includeNewProcessSymbols ? "new-process" : null);
@@ -627,6 +717,12 @@ namespace TraceEventTests
                 if (includeNativeSample)
                 {
                     Sample(2, 950, 0x12345000);
+                }
+                if (includeFinalOverlays)
+                {
+                    Map(2, 960, 2, Base + 0x40, Base + 0x5f, "early-overlay");
+                    Map(2, 960, 3, Base + 0x5f, Base + 0x80, "late-overlay");
+                    Sample(2, 960, Base, Base + 0x40, Base + 0x50, Base + 0x5f, Base + 0x80);
                 }
             });
             writer.WriteEndBlock();
@@ -861,7 +957,7 @@ namespace TraceEventTests
         /// </summary>
         private sealed class TimeScopedEventPipeWriter : EventPipeWriterV6
         {
-            public void WriteHeadersWithNonZeroSyncTime()
+            public void WriteHeadersWithNonZeroSyncTime(long qpcFrequency = 1000)
             {
                 _writer.WriteNetTraceHeaderV6OrGreater(6, 0);
                 _writer.WriteBlockV6OrGreater(1 /* BlockKind.Trace */, w =>
@@ -876,7 +972,7 @@ namespace TraceEventTests
                     w.Write((short)now.Second);
                     w.Write((short)now.Millisecond);
                     w.Write((long)1);           // syncTimeQPC
-                    w.Write((long)1000);        // qpcFreq
+                    w.Write(qpcFrequency);      // qpcFreq
                     w.Write(8);                 // pointer size
                     w.Write(0);                 // key/value pair count
                 });
