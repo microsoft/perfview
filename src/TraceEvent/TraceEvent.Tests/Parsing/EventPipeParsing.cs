@@ -285,6 +285,8 @@ namespace TraceEventTests
 
                     int stacksBeforeReset = 0;
                     int stacksAfterReset = -1;
+                    int recentStacksBeforeReset = 0;
+                    int recentStacksAfterReset = -1;
                     // RunContinuationsAsynchronously so awaiting this cannot resume inline on the
                     // event processing thread - the continuation below stops the session and waits
                     // on the processing task, which would deadlock if it ran on that thread.
@@ -308,9 +310,9 @@ namespace TraceEventTests
                                 .GetValue(traceLog.universalConverter);
                             int RecentStackCount() => states.Values.Cast<object>().Sum(state =>
                                 ((System.Collections.ICollection)state.GetType().GetField("RecentStacks").GetValue(state)).Count);
-                            Assert.True(RecentStackCount() > 0);
+                            recentStacksBeforeReset = RecentStackCount();
                             traceLog.TrimLiveSessionState();
-                            Assert.Equal(0, RecentStackCount());
+                            recentStacksAfterReset = RecentStackCount();
                             stacksAfterReset = traceLog.CallStacks.Count;
                             return;
                         }
@@ -337,7 +339,11 @@ namespace TraceEventTests
 
                     try
                     {
-                        Task completed = await Task.WhenAny(stackAfterReset.Task, Task.Delay(TimeSpan.FromSeconds(60)));
+                        Task completed = await Task.WhenAny(stackAfterReset.Task, processingTask, Task.Delay(TimeSpan.FromSeconds(60)));
+                        if (completed == processingTask)
+                        {
+                            await processingTask;
+                        }
                         Assert.True(completed == stackAfterReset.Task,
                             $"Timed out waiting for a call stack after the reset (interned before reset: {stacksBeforeReset}).");
                     }
@@ -349,6 +355,8 @@ namespace TraceEventTests
 
                     Assert.True(stacksBeforeReset >= MinimumInternedStacks,
                         $"Expected at least {MinimumInternedStacks} interned call stacks before the reset, saw {stacksBeforeReset}.");
+                    Assert.True(recentStacksBeforeReset > 0);
+                    Assert.Equal(0, recentStacksAfterReset);
 
                     // The interning tables were emptied.
                     Assert.Equal(0, stacksAfterReset);

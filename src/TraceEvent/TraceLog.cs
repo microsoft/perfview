@@ -7287,14 +7287,17 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         }
 
         internal TraceModuleFile UniversalMapping(string fileName, Address startAddress, Address endAddress, long timeStampQPC,
-            ProcessMappingMetadataTraceData metadata, bool forceNew, out TraceLoadedModule loadedModule, out TraceManagedModule managedModule)
+            ProcessMappingMetadataTraceData metadata, bool forceNew, out TraceLoadedModule loadedModule, out TraceManagedModule managedModule,
+            ulong metadataId = 0)
         {
             int index;
 
             // A loaded and managed modules depend on a module file, so get or create one.
             // The key is the file name.  For jitted code on Linux, this will be a memfd with a static name, which is OK
             // because this path will use the StartAddress to ensure that we get the right one.
-            TraceModuleFile moduleFile = process.Log.ModuleFiles.GetOrCreateModuleFile(fileName, startAddress);
+            TraceModuleFile moduleFile = forceNew
+                ? process.Log.ModuleFiles.GetOrCreateUniversalModuleFile(fileName, startAddress, metadataId)
+                : process.Log.ModuleFiles.GetOrCreateModuleFile(fileName, startAddress);
             long newImageSize = (long)(endAddress - startAddress);
             
             // New mappings will have an imageSize of 0 and will get set.
@@ -7465,9 +7468,27 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             return FindModuleAndIndexContainingAddress(address, timeQPC, out index, false);
         }
 
+        internal TraceLoadedModule GetLiveModuleContainingAddress(Address address)
+        {
+            if (universalMappings != null)
+            {
+                for (int i = universalMappings.Count - 1; i >= 0; --i)
+                {
+                    if (universalMappings[i].Contains(address, long.MaxValue - 1))
+                    {
+                        return universalMappings[i].Module;
+                    }
+                }
+            }
+            return FindModuleAndIndexContainingAddress(address, long.MaxValue - 1, out _, true);
+        }
+
         private TraceLoadedModule FindModuleAndIndexContainingAddress(Address address, long timeQPC, out int index, bool excludeUniversal)
         {
-            MaterializeUniversalModules();
+            if (!excludeUniversal)
+            {
+                MaterializeUniversalModules();
+            }
             modules.BinarySearch((ulong)address, out index, compareByKey);
             // Index now points at the last place where module.ImageBase <= address;
             // Search backwards from where for a module that is loaded and in range.
@@ -7564,18 +7585,20 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             });
 
             var combined = new GrowableArray<TraceLoadedModule>(sorted.Count);
+            ulong furthestImageEnd = 0;
             foreach (var entry in sorted)
             {
                 var module = entry.Module;
-                if (combined.Count > 0)
+                if (module.key == (ulong)module.ImageBase)
                 {
-                    var previous = combined[combined.Count - 1];
-                    ulong previousEnd = (ulong)previous.ImageBase + (uint)previous.ModuleFile.ImageSize;
-                    if (previousEnd > (ulong)module.ImageBase)
+                    if (furthestImageEnd > (ulong)module.ImageBase)
                     {
-                        previous.overlaps = true;
                         module.overlaps = true;
                     }
+                    ulong imageSize = (ulong)module.ModuleFile.ImageSize;
+                    ulong imageEnd = imageSize > ulong.MaxValue - (ulong)module.ImageBase
+                        ? ulong.MaxValue : (ulong)module.ImageBase + imageSize;
+                    furthestImageEnd = Math.Max(furthestImageEnd, imageEnd);
                 }
                 combined.Add(module);
             }
@@ -7874,7 +7897,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 {
                     throw new InvalidDataException("Invalid Universal mapping count.");
                 }
-                universalMappings = new List<UniversalMappingLifetime>(mappingCount);
+                universalMappings = new List<UniversalMappingLifetime>();
                 for (int i = 0; i < mappingCount; i++)
                 {
                     TraceLoadedModule module = null;
@@ -10220,8 +10243,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 TraceProcess process = codeAddresses.log.Processes[GetProcessIndex(codeAddresses)];
-                int index;
-                TraceLoadedModule loadedModule = process.LoadedModules.FindModuleAndIndexContainingAddress(Address, long.MaxValue - 1, out index);
+                TraceLoadedModule loadedModule = process.LoadedModules.GetLiveModuleContainingAddress(Address);
                 if (loadedModule != null)
                 {
                     SetModuleFileIndex(loadedModule.ModuleFile);
@@ -11141,21 +11163,53 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
             if (moduleFile == null)
             {
-                moduleFile = new TraceModuleFile(nativePath, imageBase, (ModuleFileIndex)moduleFiles.Count);
-                moduleFiles.Add(moduleFile);
-                if (nativePath != null)
-                {
-                    TraceModuleFile prevValue;
-                    if (moduleFilesByName.TryGetValue(nativePath, out prevValue))
-                    {
-                        moduleFile.next = prevValue;
-                    }
-
-                    moduleFilesByName[nativePath] = moduleFile;
-                }
+                moduleFile = CreateModuleFile(nativePath, imageBase);
             }
 
             Debug.Assert(moduleFilesByName == null || moduleFiles.Count >= moduleFilesByName.Count);
+            return moduleFile;
+        }
+
+        internal TraceModuleFile GetOrCreateUniversalModuleFile(string nativePath, Address imageBase, ulong metadataId)
+        {
+            if (nativePath == null)
+            {
+                return CreateModuleFile(null, imageBase);
+            }
+            if (universalModuleFiles == null)
+            {
+                universalModuleFiles = new Dictionary<string, Dictionary<(ulong, ulong), TraceModuleFile>>(StringComparer.OrdinalIgnoreCase);
+            }
+            if (!universalModuleFiles.TryGetValue(nativePath, out var files))
+            {
+                files = new Dictionary<(ulong, ulong), TraceModuleFile>();
+                universalModuleFiles.Add(nativePath, files);
+            }
+            var key = ((ulong)imageBase, metadataId);
+            if (!files.TryGetValue(key, out var moduleFile))
+            {
+                moduleFile = CreateModuleFile(nativePath, imageBase);
+                files.Add(key, moduleFile);
+            }
+            return moduleFile;
+        }
+
+        private TraceModuleFile CreateModuleFile(string nativePath, Address imageBase)
+        {
+            if (nativePath != null)
+            {
+                EnsureModuleFilesByName();
+            }
+            var moduleFile = new TraceModuleFile(nativePath, imageBase, (ModuleFileIndex)moduleFiles.Count);
+            moduleFiles.Add(moduleFile);
+            if (nativePath != null)
+            {
+                if (moduleFilesByName.TryGetValue(nativePath, out TraceModuleFile previous))
+                {
+                    moduleFile.next = previous;
+                }
+                moduleFilesByName[nativePath] = moduleFile;
+            }
             return moduleFile;
         }
 
@@ -11164,13 +11218,31 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         internal TraceModuleFile GetModuleFile(string fileName, Address imageBase)
         {
-            TraceModuleFile moduleFile;
+            EnsureModuleFilesByName();
+            if (moduleFilesByName.TryGetValue(fileName, out TraceModuleFile moduleFile))
+            {
+                do
+                {
+                    // TODO review the imageBase == 0 condition.  Needed to get PDB signature on managed IL.
+                    if (moduleFile.ImageBase == imageBase)
+                    {
+                        return moduleFile;
+                    }
+                    //                    options.ConversionLog.WriteLine("WARNING: " + fileName + " loaded with two base addresses 0x" + moduleImageBase.ToString("x") + " and 0x" + moduleFile.moduleImageBase.ToString("x"));
+                    moduleFile = moduleFile.next;
+                } while (moduleFile != null);
+            }
+            return moduleFile;
+        }
+
+        private void EnsureModuleFilesByName()
+        {
             if (moduleFilesByName == null)
             {
                 moduleFilesByName = new Dictionary<string, TraceModuleFile>(Math.Max(256, moduleFiles.Count + 4), StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < moduleFiles.Count; i++)
                 {
-                    moduleFile = moduleFiles[i];
+                    var moduleFile = moduleFiles[i];
                     Debug.Assert(moduleFile.next == null);
 
                     if (string.IsNullOrEmpty(moduleFile.fileName))
@@ -11189,20 +11261,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     }
                 }
             }
-            if (moduleFilesByName.TryGetValue(fileName, out moduleFile))
-            {
-                do
-                {
-                    // TODO review the imageBase == 0 condition.  Needed to get PDB signature on managed IL.
-                    if (moduleFile.ImageBase == imageBase)
-                    {
-                        return moduleFile;
-                    }
-                    //                    options.ConversionLog.WriteLine("WARNING: " + fileName + " loaded with two base addresses 0x" + moduleImageBase.ToString("x") + " and 0x" + moduleFile.moduleImageBase.ToString("x"));
-                    moduleFile = moduleFile.next;
-                } while (moduleFile != null);
-            }
-            return moduleFile;
         }
 
         internal TraceModuleFiles(TraceLog log)
@@ -11238,6 +11296,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         private TraceLog log;
         private Dictionary<string, TraceModuleFile> moduleFilesByName;
+        private Dictionary<string, Dictionary<(ulong, ulong), TraceModuleFile>> universalModuleFiles;
         private GrowableArray<TraceModuleFile> moduleFiles;
         #endregion
     }

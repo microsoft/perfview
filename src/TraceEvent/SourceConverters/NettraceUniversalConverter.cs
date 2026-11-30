@@ -65,10 +65,6 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                         _pendingExits++;
                     }
                     state.PendingExitQPC = data.TimeStampQPC;
-                    foreach (MappingGeneration generation in state.Generations)
-                    {
-                        generation.ModuleLifetime.Unload(0, ulong.MaxValue, data.TimeStampQPC, afterSamples: true);
-                    }
                     process.UniversalProcessStop(data);
                 }
             };
@@ -100,7 +96,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
 
                     _mappingMetadata.TryGetValue(data.MetadataId, out ProcessMappingMetadataTraceData metadata);
                     generation.ModuleFile = process.LoadedModules.UniversalMapping(fileName, data.StartAddress, data.EndAddress,
-                        data.TimeStampQPC, metadata, true, out TraceLoadedModule module, out TraceManagedModule managedModule);
+                        data.TimeStampQPC, metadata, true, out TraceLoadedModule module, out TraceManagedModule managedModule, data.MetadataId);
                     generation.ModuleLifetime = process.LoadedModules.RecordUniversalMapping(data.StartAddress, data.EndAddress,
                         data.TimeStampQPC, module, managedModule);
                 }
@@ -347,6 +343,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             }
             foreach (MappingGeneration generation in state.Generations)
             {
+                generation.ModuleLifetime.Unload(0, ulong.MaxValue, state.PendingExitQPC, afterSamples: true);
                 foreach (KeyValuePair<ulong, ulong> range in generation.LiveRanges)
                 {
                     SeparateCodeAddressesForMappingChange(traceLog, process, state, range.Key, range.Value, state.PendingExitQPC, false);
