@@ -172,17 +172,12 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 return;
             }
 
-            // Sweep sorted addresses through both live and historical inclusive ranges.
+            // Sweep sorted addresses through the live inclusive ranges.
             // The highest active generation is the visible overlay.
             var boundaries = new List<MappingBoundary>();
             for (int i = 0; i < state.Generations.Count; i++)
             {
                 MappingGeneration generation = state.Generations[i];
-                if (generation.StartAddress <= generation.EndAddress)
-                {
-                    boundaries.Add(new MappingBoundary(generation.StartAddress, false, -1));
-                    boundaries.Add(new MappingBoundary(generation.EndAddress, true, -1));
-                }
                 foreach (KeyValuePair<ulong, ulong> range in generation.LiveRanges)
                 {
                     boundaries.Add(new MappingBoundary(range.Key, false, i));
@@ -199,7 +194,6 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 traceLog.CodeAddresses.Address(x).CompareTo(traceLog.CodeAddresses.Address(y)));
             process.unresolvedCodeAddressesIsSorted = true;
             var activeGenerations = new SortedSet<int>();
-            int historicalRanges = 0;
             int boundaryIndex = 0;
             int keep = 0;
             for (int i = 0; i < process.unresolvedCodeAddresses.Count; i++)
@@ -211,11 +205,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                      (boundaries[boundaryIndex].Address == address && !boundaries[boundaryIndex].IsEnd)))
                 {
                     MappingBoundary boundary = boundaries[boundaryIndex++];
-                    if (boundary.GenerationIndex < 0)
-                    {
-                        historicalRanges += boundary.IsEnd ? -1 : 1;
-                    }
-                    else if (boundary.IsEnd)
+                    if (boundary.IsEnd)
                     {
                         activeGenerations.Remove(boundary.GenerationIndex);
                     }
@@ -228,11 +218,6 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 if (activeGenerations.Count != 0)
                 {
                     state.Generations[activeGenerations.Max].CodeAddresses.Add(index);
-                    process.codeAddressesInProcess.Remove(address);
-                }
-                else if (historicalRanges != 0)
-                {
-                    // A gap must not fall back to an unloaded Universal module.
                     process.codeAddressesInProcess.Remove(address);
                 }
                 else
@@ -290,7 +275,32 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             }
 
             // Remember the stacks of the events at the latest timestamp, see SeparateCodeAddressesForMappingChange.
-            ProcessMappingState state = GetOrCreateMappingState(process);
+            var recent = new RecentStack(eventIndex, blockingEventIndex, callStackIndex);
+            TraceLog log = process.Log;
+            ProcessMappingState kernelState = null;
+            if (process.ProcessID != 0 && !(log.rawEventSourceToConvert is EventPipeEventSource))
+            {
+                for (CallStackIndex cur = callStackIndex; cur >= 0; cur = log.CallStacks.Caller(cur))
+                {
+                    ulong address = log.CodeAddresses.Address(log.CallStacks.CodeAddressIndex(cur));
+                    if (process.IsKernelAddress(address, log.pointerSize))
+                    {
+                        TraceProcess kernel = log.Processes.GetOrCreateProcess(0, log.sessionStartTimeQPC);
+                        kernelState = GetOrCreateMappingState(kernel);
+                        recent.Shared = new SharedRecentStack(callStackIndex);
+                        break;
+                    }
+                }
+            }
+            RememberRecentStack(GetOrCreateMappingState(process), timeStampQPC, recent);
+            if (kernelState != null)
+            {
+                RememberRecentStack(kernelState, timeStampQPC, recent);
+            }
+        }
+
+        private static void RememberRecentStack(ProcessMappingState state, long timeStampQPC, RecentStack recent)
+        {
             if (timeStampQPC < state.RecentStacksQPC)
             {
                 return;
@@ -300,7 +310,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 state.RecentStacks.Clear();
                 state.RecentStacksQPC = timeStampQPC;
             }
-            state.RecentStacks.Add(new RecentStack(eventIndex, blockingEventIndex, callStackIndex));
+            state.RecentStacks.Add(recent);
         }
 
         internal void OnEventAddressAdded(TraceProcess process, long timeStampQPC, int index)
@@ -382,7 +392,14 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             foreach (CodeAddressIndex codeAddressIndex in taken)
             {
                 MappingGeneration owner = state.FindNewestGenerationContaining(traceLog.CodeAddresses.Address(codeAddressIndex));
-                owner?.CodeAddresses.Add(codeAddressIndex);
+                if (owner != null)
+                {
+                    owner.CodeAddresses.Add(codeAddressIndex);
+                    if (traceLog.IsRealTime && owner.ModuleFile != null)
+                    {
+                        traceLog.CodeAddresses.codeAddresses.UnderlyingArray[(int)codeAddressIndex].SetModuleFileIndex(owner.ModuleFile);
+                    }
+                }
             }
 
             // A mapping change governs samples at its timestamp, even if they were written before it.
@@ -399,7 +416,8 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                         if (newStack != recent.StackIndex)
                         {
                             traceLog.ReplaceStackForEvent(recent.EventIndex, recent.BlockingEventIndex, newStack);
-                            state.RecentStacks[i] = new RecentStack(recent.EventIndex, recent.BlockingEventIndex, newStack);
+                            recent.StackIndex = newStack;
+                            state.RecentStacks[i] = recent;
                         }
                     }
                 }
@@ -432,8 +450,6 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
         {
             public MappingGeneration(ulong startAddress, ulong endAddress)
             {
-                StartAddress = startAddress;
-                EndAddress = endAddress;
                 if (startAddress <= endAddress)
                 {
                     LiveRanges.Add(new KeyValuePair<ulong, ulong>(startAddress, endAddress));
@@ -479,8 +495,6 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
 
             public TraceModuleFile ModuleFile;              // Null for jitted code mappings.
             public TraceLoadedModules.UniversalMappingLifetime ModuleLifetime;
-            public readonly ulong StartAddress;
-            public readonly ulong EndAddress;
             public readonly List<CodeAddressIndex> CodeAddresses = new List<CodeAddressIndex>();
             public readonly List<KeyValuePair<ulong, ulong>> LiveRanges = new List<KeyValuePair<ulong, ulong>>();
         }
@@ -491,12 +505,29 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             {
                 EventIndex = eventIndex;
                 BlockingEventIndex = blockingEventIndex;
-                StackIndex = stackIndex;
+                _stackIndex = stackIndex;
+                Shared = null;
             }
 
             public readonly EventIndex EventIndex;
             public readonly EventIndex BlockingEventIndex;
-            public readonly CallStackIndex StackIndex;
+            public CallStackIndex StackIndex
+            {
+                get => Shared == null ? _stackIndex : Shared.StackIndex;
+                set
+                {
+                    if (Shared == null) { _stackIndex = value; }
+                    else { Shared.StackIndex = value; }
+                }
+            }
+            public SharedRecentStack Shared;
+            private CallStackIndex _stackIndex;
+        }
+
+        private sealed class SharedRecentStack
+        {
+            public SharedRecentStack(CallStackIndex stackIndex) { StackIndex = stackIndex; }
+            public CallStackIndex StackIndex;
         }
 
         private struct MappingBoundary

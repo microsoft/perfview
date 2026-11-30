@@ -2515,7 +2515,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 foreach (var module in process.LoadedModules)
                 {
                     // We did not unload the module
-                    if (module.unloadTimeQPC == long.MaxValue && module.ImageBase != 0)
+                    if (module.unloadTimeQPC == long.MaxValue && module.ImageBase != 0 &&
+                        !process.LoadedModules.IsUniversalModule(module))
                     {
                         // simulate a module unload, and resolve all code addresses in the module's range.
                         CodeAddresses.ForAllUnresolvedCodeAddressesInRange(process, module.ImageBase, module.ModuleFile.ImageSize, false, delegate (ref TraceCodeAddresses.CodeAddressInfo info)
@@ -2671,7 +2672,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 eventsToCodeAddresses[eventsToCodeAddresses.Count - 1].EventIndex <= (EventIndex)eventCount);
 
             eventsToCodeAddresses.Add(new EventsToCodeAddressIndex(MaxEventIndex, address, codeAddressIndex));
-            universalConverter?.OnEventAddressAdded(process, data.TimeStampQPC, eventsToCodeAddresses.Count - 1);
+            universalConverter?.OnEventAddressAdded(codeAddresses.ProcessForAddress(process, address), data.TimeStampQPC, eventsToCodeAddresses.Count - 1);
             return true;
         }
 
@@ -6647,7 +6648,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             // the current event. If not, we assume that there were silent thread deaths and creations and simply create
             // a new TraceThread. Note that this problem mostly goes away when we have just a single circular buffer since
             // we won't lose the Thread death and creation events.
-            if (process != null && process.ProcessID != -1 && retThread != null && retThread.process.ProcessID != -1 && process.ProcessID != retThread.process.ProcessID)
+            if (process != null && process.ProcessID != -1 && retThread != null && retThread.process.ProcessID != -1 && process != retThread.process)
             {
                 retThread = null;
             }
@@ -6973,7 +6974,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         public TraceLoadedModule GetModuleContainingAddress(Address address, double timeRelativeMSec)
         {
             long timeQPC = process.Log.RelativeMSecToQPC(timeRelativeMSec);
-            if (universalMappings != null)
+            if (universalMappings != null && timeRelativeMSec <= process.EndTimeRelativeMsec)
             {
                 for (int i = universalMappings.Count - 1; i >= 0; --i)
                 {
@@ -6993,7 +6994,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         public TraceLoadedModule GetLoadedModule(string fileName, double timeRelativeMSec)
         {
-            if (universalMappings != null)
+            if (universalMappings != null && timeRelativeMSec <= process.EndTimeRelativeMsec)
             {
                 for (int i = universalMappings.Count - 1; i >= 0; --i)
                 {
@@ -7010,7 +7011,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         private TraceLoadedModule GetLoadedModuleAtTime(string fileName, long timeQPC, bool includeUniversal = true)
         {
-            if (includeUniversal && universalMappings != null)
+            if (includeUniversal && universalMappings != null && timeQPC <= process.endTimeQPC)
             {
                 for (int i = universalMappings.Count - 1; i >= 0; --i)
                 {
@@ -7470,7 +7471,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         internal TraceLoadedModule GetLiveModuleContainingAddress(Address address)
         {
-            if (universalMappings != null)
+            if (universalMappings != null && process.endTimeQPC == long.MaxValue)
             {
                 for (int i = universalMappings.Count - 1; i >= 0; --i)
                 {
@@ -7482,6 +7483,9 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             }
             return FindModuleAndIndexContainingAddress(address, long.MaxValue - 1, out _, true);
         }
+
+        internal bool IsUniversalModule(TraceLoadedModule module) =>
+            universalModuleRecords != null && universalModuleRecords.Contains(module);
 
         private TraceLoadedModule FindModuleAndIndexContainingAddress(Address address, long timeQPC, out int index, bool excludeUniversal)
         {
@@ -9519,7 +9523,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// <summary>
         /// All processes might have kernel addresses in them, this returns the kernel process (process ID == 0) if 'address' is a kernel address.
         /// </summary>
-        private TraceProcess ProcessForAddress(TraceProcess process, Address address)
+        internal TraceProcess ProcessForAddress(TraceProcess process, Address address)
         {
             if (process.IsKernelAddress(address, log.pointerSize))
             {
