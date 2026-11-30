@@ -1857,12 +1857,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         EventIndex eventIndex = pastEventInfo.GetEventIndex(prevEventIndex);
                         Debug.Assert(eventIndex != EventIndex.Invalid); // We don't delete CLR events and that is the only way eventIndexes can be invalid
                         AddStackToEvent(eventIndex, callStackIndex);
+                        universalConverter?.OnStackAddedToEvent(process, eventIndex, pastEventInfo.GetTimeStampQPC(prevEventIndex), callStackIndex);
                         pastEventInfo.GetEventCounts(prevEventIndex).m_stackCount++;
                         return;
                     }
                 }
             };
-            rawEvents.Clr.ClrStackWalk += clrStackWalk;
+            rawEvents.Clr.ClrStackWalk += SynchronizeUniversalStackCallback(clrStackWalk);
 
             // Process stack trace from EventPipe trace
             Action<ClrThreadStackWalkTraceData> clrThreadStackWalk = delegate (ClrThreadStackWalkTraceData data)
@@ -1893,16 +1894,17 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 // Get the previous event and add stack
                 EventIndex eventIndex = pastEventInfo.GetEventIndex(prevEventIndex);
                 AddStackToEvent(eventIndex, callStackIndex);
+                universalConverter?.OnStackAddedToEvent(process, eventIndex, pastEventInfo.GetTimeStampQPC(prevEventIndex), callStackIndex);
                 pastEventInfo.GetEventCounts(prevEventIndex).m_stackCount++;
 
                 return;
             };
             var eventPipeParser = new SampleProfilerTraceEventParser(rawEvents);
-            eventPipeParser.ThreadStackWalk += clrThreadStackWalk;
+            eventPipeParser.ThreadStackWalk += SynchronizeUniversalStackCallback(clrThreadStackWalk);
 
             var clrPrivate = new ClrPrivateTraceEventParser(rawEvents);
-            clrPrivate.ClrStackWalk += clrStackWalk;
-            kernelParser.StackWalkStack += delegate (StackWalkStackTraceData data)
+            clrPrivate.ClrStackWalk += SynchronizeUniversalStackCallback(clrStackWalk);
+            kernelParser.StackWalkStack += SynchronizeUniversalStackCallback(delegate (StackWalkStackTraceData data)
             {
                 bookKeepingEvent = true;
                 if (processingDisabled)
@@ -1959,9 +1961,9 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         }
                     }
                 }
-            };
+            });
 
-            kernelParser.StackWalkStackKeyKernel += delegate (StackWalkRefTraceData data)
+            kernelParser.StackWalkStackKeyKernel += SynchronizeUniversalStackCallback(delegate (StackWalkRefTraceData data)
             {
                 bookKeepingEvent = true;
                 if (processingDisabled)
@@ -1981,9 +1983,9 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         stackInfo.AddEntryToThread(ref thread.lastEntryIntoKernel);    // If not done remember to complete it
                     }
                 }
-            };
+            });
 
-            kernelParser.StackWalkStackKeyUser += delegate (StackWalkRefTraceData data)
+            kernelParser.StackWalkStackKeyUser += SynchronizeUniversalStackCallback(delegate (StackWalkRefTraceData data)
             {
                 bookKeepingEvent = true;
                 if (processingDisabled)
@@ -2002,14 +2004,14 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         stackInfo.LogUserStackFragment(data.StackKey, this);
                     }
                 }
-            };
+            });
 
             // Matches Delete and Rundown events;
-            kernelParser.AddCallbackForEvents<StackWalkDefTraceData>(delegate (StackWalkDefTraceData data)
+            kernelParser.AddCallbackForEvents<StackWalkDefTraceData>(SynchronizeUniversalStackCallback(delegate (StackWalkDefTraceData data)
             {
                 bookKeepingEvent = true;
                 LogStackDefinition(data);
-            });
+            }));
 
             // The following 3 callbacks for a small state machine to determine whether the process
             // is running server GC and what the server GC threads are.
@@ -2666,7 +2668,23 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 eventsToCodeAddresses[eventsToCodeAddresses.Count - 1].EventIndex <= (EventIndex)eventCount);
 
             eventsToCodeAddresses.Add(new EventsToCodeAddressIndex(MaxEventIndex, address, codeAddressIndex));
+            universalConverter?.OnEventAddressAdded(process, data.TimeStampQPC, eventsToCodeAddresses.Count - 1);
             return true;
+        }
+
+        private Action<T> SynchronizeUniversalStackCallback<T>(Action<T> callback)
+        {
+            if (!IsRealTime)
+            {
+                return callback;
+            }
+            return data =>
+            {
+                lock (UniversalMappingSyncRoot)
+                {
+                    callback(data);
+                }
+            };
         }
 
         /// <summary>
@@ -2761,7 +2779,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     TraceProcess process = Processes.GetOrCreateProcess(stackEvent.ProcessID, stackEvent.TimeStampQPC);
                     TraceThread thread = Threads.GetOrCreateThread(stackEvent.ThreadID, stackEvent.TimeStampQPC, process);
 
-                    stackInfo = AllocateIncompleteStack(eventIndex, thread, pastEventInfo.GetBlockingEventIndex(pastEventIndex));
+                    stackInfo = AllocateIncompleteStack(eventIndex, thread, pastEventInfo.GetBlockingEventIndex(pastEventIndex), eventTimeStampQPC);
                     pastEventInfo.SetEventStackInfo(pastEventIndex, stackInfo);     // Remember that we have info about this event.
                     pastEventInfo.GetEventCounts(pastEventIndex).m_stackCount++;
                 }
@@ -2916,7 +2934,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             }
         }
 
-        private IncompleteStack AllocateIncompleteStack(EventIndex eventIndex, TraceThread thread, EventIndex blockingEventIndex)
+        private IncompleteStack AllocateIncompleteStack(EventIndex eventIndex, TraceThread thread, EventIndex blockingEventIndex, long eventTimeStampQPC)
         {
             Debug.Assert(eventIndex != EventIndex.Invalid);
             var ret = freeEventStackInfos;
@@ -2929,7 +2947,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 freeEventStackInfos = ret.NextEventWithKernelKey;
                 ret.Clear();
             }
-            ret.Initialize(eventIndex, thread, blockingEventIndex);
+            ret.Initialize(eventIndex, thread, blockingEventIndex, eventTimeStampQPC);
             return ret;
         }
         private void FreeIncompleteStack(IncompleteStack toFree)
@@ -2975,13 +2993,14 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             /// <summary>
             /// Clear all entries that can potentially change every time.
             /// </summary>
-            public void Initialize(EventIndex eventIndex, TraceThread thread, EventIndex blockingEventIndex)
+            public void Initialize(EventIndex eventIndex, TraceThread thread, EventIndex blockingEventIndex, long eventTimeStampQPC)
             {
                 Debug.Assert(IsDead);
                 UserModeStackIndex = CallStackIndex.Invalid;
                 EventIndex = eventIndex;
                 Thread = thread;
                 BlockingEventIndex = blockingEventIndex;
+                EventTimeStampQPC = eventTimeStampQPC;
                 Debug.Assert(PrevKernelEventOnSameThread == null);
                 Debug.Assert(!WaitingToLeaveKernel);
                 Debug.Assert(NextEventWithKernelKey == null);
@@ -3131,6 +3150,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         {
                             // Failsafe if the assert fails, drop the stack since it is just the thread and process anyway.
                             eventLog.AddStackToEvent(EventIndex, UserModeStackIndex);
+                            eventLog.universalConverter?.OnStackAddedToEvent(Thread.Process, EventIndex, EventTimeStampQPC, UserModeStackIndex, BlockingEventIndex);
                             if (BlockingEventIndex != Tracing.EventIndex.Invalid)
                             {
                                 eventLog.cswitchBlockingEventsToStacks.Add(new EventsToStackIndex(BlockingEventIndex, UserModeStackIndex));
@@ -3187,6 +3207,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
             // Stuff about the event itself.
             internal EventIndex EventIndex { get; private set; } // We remember the event index for this stack mostly so we can know when this entry is
+            internal long EventTimeStampQPC { get; private set; }
 
             /// <summary>
             /// We track the stacks for when CSwitches block, this is the CSWITCH event where that blocking happened.
@@ -3342,7 +3363,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     {
                         // If this is a kernel event, we have to defer making the stack (it is incomplete).
                         // Make a new IncompleteStack to track that (unlike other stack events we don't need to go looking for it.
-                        IncompleteStack stackInfo = AllocateIncompleteStack(eventIndex, thread, EventIndex.Invalid);    // Blocking stack can be invalid because CSWitches don't use this path.
+                        IncompleteStack stackInfo = AllocateIncompleteStack(eventIndex, thread, EventIndex.Invalid, data.TimeStampQPC);    // Blocking stack can be invalid because CSWitches don't use this path.
                         Debug.Assert(!(data is CSwitchTraceData));        // CSwtiches don't use this form of call stacks.  When they do set setackInfo.IsCSwitch.
 
                         // Remember the kernel frames
@@ -4476,6 +4497,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             public void SetHasStack(PastEventInfoIndex index) { pastEventInfo[(int)index].hasAStack = true; }
             public int GetThreadID(PastEventInfoIndex index) { return pastEventInfo[(int)index].ThreadID; }
             public EventIndex GetEventIndex(PastEventInfoIndex index) { return pastEventInfo[(int)index].EventIndex; }
+            public long GetTimeStampQPC(PastEventInfoIndex index) { return pastEventInfo[(int)index].QPCTime; }
             public EventIndex GetBlockingEventIndex(PastEventInfoIndex index) { return pastEventInfo[(int)index].BlockingEventIndex; }
             public TraceEventCounts GetEventCounts(PastEventInfoIndex index) { return pastEventInfo[(int)index].CountForEvent; }
             public IncompleteStack GetEventStackInfo(PastEventInfoIndex index)
@@ -4594,17 +4616,38 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// Changes the stack associated with 'eventIndex' (previously set by AddStackToEvent) to 'stackIndex'.
         /// This is intended for recent events, so the search starts at the end.
         /// </summary>
-        internal void ReplaceStackForEvent(EventIndex eventIndex, CallStackIndex stackIndex)
+        internal void ReplaceStackForEvent(EventIndex eventIndex, EventIndex blockingEventIndex, CallStackIndex stackIndex)
         {
             for (int i = eventsToStacks.Count - 1; 0 <= i; --i)
             {
                 if (eventsToStacks[i].EventIndex == eventIndex)
                 {
                     eventsToStacks[i] = new EventsToStackIndex(eventIndex, stackIndex);
-                    return;
+                    break;
+                }
+            }
+            if (blockingEventIndex != EventIndex.Invalid)
+            {
+                for (int i = cswitchBlockingEventsToStacks.Count - 1; 0 <= i; --i)
+                {
+                    if (cswitchBlockingEventsToStacks[i].EventIndex == blockingEventIndex)
+                    {
+                        cswitchBlockingEventsToStacks[i] = new EventsToStackIndex(blockingEventIndex, stackIndex);
+                        break;
+                    }
                 }
             }
             // Not found: in real time sessions the table is periodically flushed, in which case there is nothing to update.
+        }
+
+        internal void ReplaceEventCodeAddress(int index, TraceProcess process, HashSet<CodeAddressIndex> taken)
+        {
+            var entry = eventsToCodeAddresses[index];
+            if (taken.Contains(entry.CodeAddressIndex))
+            {
+                entry.CodeAddressIndex = codeAddresses.ReplaceTakenCodeAddressIndex(process, entry.CodeAddressIndex);
+                eventsToCodeAddresses[index] = entry;
+            }
         }
 
         private static readonly Func<EventIndex, EventsToStackIndex, int> stackComparer = delegate (EventIndex eventID, EventsToStackIndex elem)
@@ -4636,6 +4679,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         internal TraceLogOptions options;
         internal bool registeringStandardParsers;                   // Are we registering
         internal NettraceUniversalConverter universalConverter;
+        internal object UniversalMappingSyncRoot => (object)realTimeQueue ?? universalMappingSyncRoot;
+        private readonly object universalMappingSyncRoot = new object();
 
         // Used for Real Time
         private struct QueueEntry

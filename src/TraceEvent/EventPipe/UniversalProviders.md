@@ -72,8 +72,11 @@ A mapping overlays the latest still-live mapping at each address it covers. Unlo
 An unload applies at its timestamp, so samples exactly at that timestamp see the remaining live mappings, not the unloaded range. At equal timestamps, emit ProcessCreate first, then unloads, then mappings and their symbols, then samples, and finally ProcessExit. TraceLog also accommodates samples written before mapping changes at the same timestamp.
 
 TraceLog persists these lifetimes in ETLX for module lookup, including partial unloads and restored overlays. `GetLoadedModule` returns a mapping while any portion remains live; `GetModuleContainingAddress` returns the mapping visible at the requested address and time.
+Older ETLX readers that ignore the persisted timeline can still open the file, but may return stale or imprecise module lookup results.
 
 Readers that do not recognize ProcessMappingUnload (stable event ID 6) can continue to parse the trace but may retain stale symbols after an unload. No lifecycle completeness signal or tombstone compatibility mode is provided.
+
+TraceLog does not guarantee correct attribution when CLR method events overlap Universal mappings in the same process.
 
 ## Universal Events Provider
 The universal events provider is named "Universal.Events". It's purpose is to provide events that contain a value and have a callstack. There are no stable event IDs, but there will be a set of stable names.  Required fields as listed above in this document are used to assist tools in interpreting the events.

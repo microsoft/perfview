@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using FastSerialization;
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Etlx;
@@ -25,6 +27,7 @@ namespace TraceEventTests
     {
         private static readonly Guid UniversalSystemProviderGuid = new Guid("8c107b6c-79f8-5231-4de6-2a0e20a3f562");
         private static readonly Guid UniversalEventsProviderGuid = new Guid("bc5e5d63-9799-5873-33d9-fba8316cef71");
+        private static readonly Guid AddressEventProviderGuid = new Guid("5a8d10fd-0445-4776-867c-3474d34265d1");
 
         private const int ProcessCreateMetadataId = 1;
         private const int ProcessMappingMetadataId = 2;
@@ -201,6 +204,127 @@ namespace TraceEventTests
             Assert.Contains("ClrMethod", sample.method);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void EventAddressFieldsFollowMappingChangesAtSameTimestamp(bool mappingFirst)
+        {
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(mappingFirst, distinctModules: true, includeAddressEvents: true)))
+            using (var source = new EventPipeEventSource(stream))
+            using (var etlx = new MemoryStream())
+            {
+                ((ITraceParserServices)source).RegisterEventTemplate(new AddressFieldTraceData());
+                TraceLog.CreateFromEventPipeEventSources(source,
+                    new IOStreamStreamWriter(etlx, SerializationSettings.Default, leaveOpen: true), null);
+                etlx.Position = 0;
+                using (var log = new TraceLog(etlx))
+                {
+                    var methods = new Dictionary<long, string>();
+                    foreach (TraceEvent data in log.Events)
+                    {
+                        if (data.ProviderGuid == AddressEventProviderGuid)
+                        {
+                            var index = log.GetCodeAddressIndexAtEvent(Base + 0x40, data);
+                            Assert.NotEqual(CodeAddressIndex.Invalid, index);
+                            methods[data.TimeStampQPC] = log.CodeAddresses[index].Method?.FullMethodName;
+                        }
+                    }
+                    Assert.Equal("A", methods[299]);
+                    Assert.Equal("B", methods[300]);
+                    Assert.Equal("A", methods[200]);
+                    Assert.Null(methods[500]);
+                }
+            }
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void SeparateStackWalkFollowsMappingAtSameTimestamp(bool mappingFirst)
+        {
+            var samples = GetLeafFrames(BuildLifecycleNettrace(mappingFirst, includeSeparateStack: true));
+            AssertSample(samples, ReusePid, 300, Base + 0x41, "B");
+        }
+
+        [Fact]
+        public void SameTimeMappingChangeRebindsBlockingStack()
+        {
+            const EventIndex eventIndex = (EventIndex)10000;
+            const EventIndex blockingEventIndex = (EventIndex)10001;
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(false)))
+            using (var source = new EventPipeEventSource(stream))
+            using (var etlx = new MemoryStream())
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            {
+                log.rawEventSourceToConvert = source;
+                log.options = new TraceLogOptions();
+                var parser = new UniversalEventsTraceEventParser(source);
+                bool added = false;
+                parser.cpu += data =>
+                {
+                    if (!added && data.ProcessID == ReusePid && data.TimeStampQPC == 300)
+                    {
+                        var process = log.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                        var thread = log.Threads.GetOrCreateThread(data.ThreadID, data.TimeStampQPC, process);
+                        var address = log.CodeAddresses.GetOrCreateCodeAddressIndex(process, Base + 0x41);
+                        var stack = log.CallStacks.InternCallStackIndex(address, TraceCallStacks.GetRootForThread(thread.ThreadIndex));
+                        var incomplete = new TraceLog.IncompleteStack();
+                        incomplete.Initialize(eventIndex, thread, blockingEventIndex, data.TimeStampQPC);
+                        incomplete.LogUserStackFragment(stack, log);
+                        added = true;
+                    }
+                };
+                using (var writer = new IOStreamStreamWriter(etlx, SerializationSettings.Default, leaveOpen: true))
+                using (var serializer = new Serializer(writer, log)) { }
+
+                Assert.True(added);
+                var stackIndex = log.GetCallStackIndexForEventIndex(eventIndex);
+                Assert.Equal(stackIndex, log.GetCallStackIndexForCSwitchBlockingEventIndex(blockingEventIndex));
+                Assert.Equal("B", log.CodeAddresses[log.CallStacks.CodeAddressIndex(stackIndex)].Method.FullMethodName);
+            }
+        }
+
+        [Fact]
+        public void UnrelatedNativeModuleResolvesAfterUniversalProcessing()
+        {
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(true, includeNativeSample: true)))
+            using (var source = new EventPipeEventSource(stream))
+            using (var etlx = new MemoryStream())
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            {
+                log.rawEventSourceToConvert = source;
+                log.options = new TraceLogOptions();
+                var parser = new UniversalEventsTraceEventParser(source);
+                bool added = false;
+                parser.cpu += data =>
+                {
+                    if (!added && data.ProcessID == OtherPid && data.TimeStampQPC == 950)
+                    {
+                        var process = log.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                        process.LoadedModules.UniversalMapping("native.so", 0x12345000, 0x12345fff, data.TimeStampQPC, null);
+                        added = true;
+                    }
+                };
+                using (var writer = new IOStreamStreamWriter(etlx, SerializationSettings.Default, leaveOpen: true))
+                using (var serializer = new Serializer(writer, log)) { }
+                Assert.True(added);
+                etlx.Position = 0;
+                using (var converted = new TraceLog(etlx))
+                {
+                    foreach (TraceEvent data in converted.Events)
+                    {
+                        if (data.ProcessID == OtherPid && data.TimeStampQPC == 950 &&
+                            data.CallStack()?.CodeAddress.Address == 0x12345000)
+                        {
+                            Assert.Equal("native.so", data.CallStack().CodeAddress.ModuleName);
+                            return;
+                        }
+                    }
+                }
+                Assert.Fail("Native sample not found.");
+            }
+        }
+
         [Fact]
         public void TracksRecentStacksForNonEventPipeSources()
         {
@@ -224,6 +348,34 @@ namespace TraceEventTests
                     var stacks = (System.Collections.ICollection)states[process].GetType().GetField("RecentStacks").GetValue(states[process]);
                     Assert.Single(stacks);
                 }
+            }
+        }
+
+        [Fact]
+        public async Task MappingCallbacksSynchronizeWithRecentStackClearing()
+        {
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(true)))
+            using (var source = new EventPipeEventSource(stream))
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            using (var started = new ManualResetEventSlim())
+            using (var mapped = new ManualResetEventSlim())
+            {
+                var converter = new NettraceUniversalConverter();
+                converter.BeforeProcess(log, source);
+                var parser = new UniversalSystemTraceEventParser(source);
+                parser.ProcessCreate += _ => started.Set();
+                parser.ProcessMapping += _ => mapped.Set();
+                Task processing;
+                lock (log.UniversalMappingSyncRoot)
+                {
+                    processing = Task.Run(() => source.Process());
+                    Assert.True(started.Wait(TimeSpan.FromSeconds(10)));
+                    Assert.False(mapped.Wait(TimeSpan.FromMilliseconds(250)));
+                    converter.ClearRecentStacks();
+                }
+                Assert.Same(processing, await Task.WhenAny(processing, Task.Delay(TimeSpan.FromSeconds(10))));
+                await processing;
+                Assert.True(mapped.IsSet);
             }
         }
 
@@ -286,11 +438,14 @@ namespace TraceEventTests
         }
 
         private static byte[] BuildLifecycleNettrace(bool mappingFirst, bool includeUnloads = true, bool includeNewProcessSymbols = true,
-            bool distinctModules = false, bool includeClrMethod = false)
+            bool distinctModules = false, bool includeClrMethod = false, bool includeAddressEvents = false,
+            bool includeNativeSample = false, bool includeSeparateStack = false)
         {
             const int unloadMetadataId = 5;
             const int exitMetadataId = 6;
             const int clrMethodMetadataId = 7;
+            const int addressMetadataId = 8;
+            const int stackWalkMetadataId = 10;
             var writer = new TimeScopedEventPipeWriter();
             writer.WriteHeadersWithNonZeroSyncTime();
             writer.WriteMetadataBlock(
@@ -300,6 +455,10 @@ namespace TraceEventTests
                 new EventMetadata(unloadMetadataId, "Universal.System", "ProcessMappingUnload", 6) { ProviderId = UniversalSystemProviderGuid },
                 new EventMetadata(exitMetadataId, "Universal.System", "ProcessExit", 2) { ProviderId = UniversalSystemProviderGuid },
                 new EventMetadata(clrMethodMetadataId, "Microsoft-Windows-DotNETRuntime", "MethodLoadVerbose", 143) { ProviderId = ClrTraceEventParser.ProviderGuid },
+                new EventMetadata(addressMetadataId, "Test.Address", "Address", 77,
+                    new MetadataParameter("Address", MetadataTypeCode.UInt64)) { ProviderId = AddressEventProviderGuid },
+                new EventMetadata(stackWalkMetadataId, SampleProfilerTraceEventParser.ProviderName, "ThreadStackWalk", 1)
+                    { ProviderId = SampleProfilerTraceEventParser.ProviderGuid },
                 new EventMetadata(CpuSampleMetadataId, "Universal.Events", "cpu", 1,
                     new MetadataParameter("Value", MetadataTypeCode.VarUInt)) { ProviderId = UniversalEventsProviderGuid });
             writer.WriteThreadBlock(w =>
@@ -374,7 +533,14 @@ namespace TraceEventTests
                 Emit(2, ProcessCreateMetadataId, 100, 0, bw => WriteProcessCreatePayload(bw, "other"));
                 Emit(3, ProcessCreateMetadataId, 100, 0, bw => WriteProcessCreatePayload(bw, "last"));
                 Emit(5, ProcessCreateMetadataId, 100, 0, bw => WriteProcessCreatePayload(bw, "no-symbol"));
-                Map(1, 200, 1, Base, Base + 0xff, "A");
+                AtTime(() => Map(1, 200, 1, Base, Base + 0xff, "A"),
+                    () =>
+                    {
+                        if (includeAddressEvents)
+                        {
+                            Emit(1, addressMetadataId, 200, 0, bw => bw.Write(Base + 0x40));
+                        }
+                    });
                 Map(2, 200, 1, Base, Base + 0xff, "other-process");
                 Map(3, 200, 1, ulong.MaxValue - 0xff, ulong.MaxValue, "last-byte");
                 Map(5, 200, 1, Base, Base + 0xff, null);
@@ -382,8 +548,24 @@ namespace TraceEventTests
                 {
                     Sample(1, 299, Base + 0x40);
                 }
+                if (includeAddressEvents)
+                {
+                    Emit(1, addressMetadataId, 299, 0, bw => bw.Write(Base + 0x40));
+                }
                 AtTime(() => Map(1, 300, 2, Base + 0x40, Base + 0x7f, "B"),
-                    () => Sample(1, 300, Base, Base + 0x40, Base + 0x80));
+                    () =>
+                    {
+                        Sample(1, 300, Base, Base + 0x40, Base + 0x80);
+                        if (includeAddressEvents)
+                        {
+                            Emit(1, addressMetadataId, 300, 0, bw => bw.Write(Base + 0x40));
+                        }
+                        if (includeSeparateStack)
+                        {
+                            Emit(1, CpuSampleMetadataId, 300, 0, bw => bw.WriteVarUInt(1));
+                            Emit(1, stackWalkMetadataId, 300, 0, bw => bw.Write(Base + 0x41));
+                        }
+                    });
                 if (distinctModules)
                 {
                     Emit(1, ProcessSymbolMetadataId, 301, 0, bw => WriteProcessSymbolPayload(bw, 1, 1, Base, Base + 0xff, "A"));
@@ -406,7 +588,14 @@ namespace TraceEventTests
                 AtTime(() => Unload(1, 450, 1, 0, ulong.MaxValue),
                     () => Sample(1, 450, Base, Base + 0x40, Base + 0x50));
                 AtTime(() => Unload(1, 500, 2, 0, ulong.MaxValue),
-                    () => Sample(1, 500, Base + 0x40));
+                    () =>
+                    {
+                        Sample(1, 500, Base + 0x40);
+                        if (includeAddressEvents)
+                        {
+                            Emit(1, addressMetadataId, 500, 0, bw => bw.Write(Base + 0x40));
+                        }
+                    });
                 AtTime(() => Map(1, 600, 3, Base, Base + 0xff, "C"),
                     () => Sample(1, 600, Base + 0x40));
                 AtTime(() =>
@@ -435,6 +624,10 @@ namespace TraceEventTests
                 Map(4, 900, 1, Base, Base + 0xff, includeNewProcessSymbols ? "new-process" : null);
                 Sample(4, 950, Base + 0x40);
                 Sample(2, 950, Base + 0x40);
+                if (includeNativeSample)
+                {
+                    Sample(2, 950, 0x12345000);
+                }
             });
             writer.WriteEndBlock();
             return writer.ToArray();
@@ -688,6 +881,21 @@ namespace TraceEventTests
                     w.Write(0);                 // key/value pair count
                 });
             }
+
+        }
+
+        private sealed class AddressFieldTraceData : TraceEvent
+        {
+            public AddressFieldTraceData() : base(77, 0, "Address", Guid.Empty, 0, "Info", AddressEventProviderGuid, "Test.Address")
+            {
+                Target = (Action<AddressFieldTraceData>)(_ => { });
+            }
+
+            public override string[] PayloadNames => new[] { "Address" };
+            public override object PayloadValue(int index) => GetAddressAt(0);
+            protected internal override Delegate Target { get; set; }
+            protected internal override void Dispatch() => ((Action<AddressFieldTraceData>)Target)(this);
+            internal override bool LogCodeAddresses(Func<TraceEvent, ulong, bool> callback) => callback(this, GetAddressAt(0));
         }
     }
 }
