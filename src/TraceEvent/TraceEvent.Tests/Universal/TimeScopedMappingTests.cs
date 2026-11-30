@@ -158,6 +158,32 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public void DeferredModulesRetainOrderingAndOverlapAcrossMaterialization()
+        {
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            {
+                var modules = log.Processes.GetOrCreateProcess(10, 1).LoadedModules;
+
+                void Add(string name, ulong start, ulong end, long time, out TraceLoadedModule module, out TraceManagedModule managed)
+                {
+                    modules.UniversalMapping(name, start, end, time, null, true, out module, out managed);
+                    modules.RecordUniversalMapping(start, end, time, module, managed);
+                }
+
+                Add("wide", Base, Base + 0xfff, 10, out var wide, out var wideManaged);
+                Add("short", Base + 0x800, Base + 0x81f, 20, out var shortModule, out var shortManaged);
+                Add("second", Base, Base + 0xfff, 30, out var second, out var secondManaged);
+
+                Assert.Equal(new TraceLoadedModule[] { wide, second, wideManaged, secondManaged, shortModule, shortManaged }, modules);
+                Assert.Same(secondManaged, modules.FindModuleAndIndexContainingAddress(Base + 0x900, 40, out _));
+
+                Add("third", Base, Base + 0xfff, 50, out var third, out var thirdManaged);
+                Assert.Same(thirdManaged, modules.FindModuleAndIndexContainingAddress(Base + 0x900, 60, out _));
+                Assert.Equal(new TraceLoadedModule[] { wide, second, third, wideManaged, secondManaged, thirdManaged, shortModule, shortManaged }, modules);
+            }
+        }
+
+        [Fact]
         public void FinalCaptureUsesNewestLiveMappingAtInclusiveBoundaries()
         {
             var samples = GetLeafFrames(BuildLifecycleNettrace(true, includeFinalOverlays: true));
@@ -474,6 +500,19 @@ namespace TraceEventTests
                     var process = log.Processes.GetProcess(ReusePid, 299);
                     Assert.NotNull(process);
                     var modules = process.LoadedModules;
+                    ulong previousKey = 0;
+                    bool previousManaged = false;
+                    int moduleCount = 0;
+                    foreach (var module in modules)
+                    {
+                        Assert.True(module.key >= previousKey);
+                        bool managed = module is TraceManagedModule;
+                        Assert.False(module.key == previousKey && previousManaged && !managed);
+                        previousKey = module.key;
+                        previousManaged = managed;
+                        moduleCount++;
+                    }
+                    Assert.True(moduleCount > 0);
                     Assert.Equal("old.so", modules.GetModuleContainingAddress(Base + 0x40, 298).FilePath);
                     Assert.Equal("new.so", modules.GetModuleContainingAddress(Base + 0x40, 299).FilePath);
                     Assert.NotNull(modules.GetLoadedModule("old.so", 299.0));

@@ -7022,6 +7022,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     }
                 }
             }
+            MaterializeUniversalModules();
             for (int i = 0; i < modules.Count; i++)
             {
                 TraceLoadedModule module = modules[i];
@@ -7042,6 +7043,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         public override string ToString()
         {
+            MaterializeUniversalModules();
             StringBuilder sb = new StringBuilder();
             sb.Append("<TraceLoadedModules Count=").Append(XmlUtilities.XmlQuote(modules.Count)).AppendLine(">");
             foreach (TraceLoadedModule module in this)
@@ -7060,6 +7062,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         public IEnumerator<TraceLoadedModule> GetEnumerator()
         {
+            MaterializeUniversalModules();
             for (int i = 0; i < modules.Count; i++)
             {
                 yield return modules[i];
@@ -7301,37 +7304,40 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 moduleFile.imageSize = newImageSize;
             }
 
-            // The loaded module is looked up by StartAddress and time to ensure that we don't use a module that hasn't been loaded yet.
-            // If the StartAddress or size don't match, then create a new one.  This handles overlapping cases.
-            loadedModule = FindModuleAndIndexContainingAddress(startAddress, timeStampQPC, out index);
-            // A different file mapped at the same range (address reuse) also gets its own loaded module.
-            if (forceNew || loadedModule == null || loadedModule.ImageBase != startAddress || loadedModule.ModuleFile.imageSize != newImageSize ||
-                (fileName != null && loadedModule.ModuleFile != moduleFile))
+            if (forceNew)
             {
-                if (forceNew)
-                {
-                    modules.BinarySearch((ulong)startAddress, out index, compareByKey);
-                    while (index >= 0 && modules[index].key == startAddress && modules[index] is TraceManagedModule)
-                    {
-                        --index;
-                    }
-                }
-                // The module file is what is used when looking up the module for an arbitrary address, so it must save both the start address and image size.
+                // Universal generations never reuse module records. Defer sorting until a legacy
+                // lookup, enumeration, or serialization needs the combined module list.
                 loadedModule = new TraceLoadedModule(process, moduleFile, startAddress);
-
-                // Set the timestamp from the mapping data
                 loadedModule.loadTimeQPC = timeStampQPC;
-
-                InsertAndSetOverlap(index + 1, loadedModule);
-            }
-
-            // Get or create a managed module.  This module is the container for dynamic symbols.
-            managedModule = FindManagedModuleAndIndex((long)startAddress, timeStampQPC, out index);
-            if (forceNew || managedModule == null)
-            {
                 managedModule = new TraceManagedModule(process, moduleFile, (long)startAddress);
                 managedModule.loadTimeQPC = timeStampQPC;
-                modules.Insert(index + 1, managedModule);
+                if (pendingUniversalModules == null)
+                {
+                    pendingUniversalModules = new List<TraceLoadedModule>();
+                }
+                pendingUniversalModules.Add(loadedModule);
+                pendingUniversalModules.Add(managedModule);
+            }
+            else
+            {
+                // Look up by address and time before deciding whether a new module is needed.
+                loadedModule = FindModuleAndIndexContainingAddress(startAddress, timeStampQPC, out index);
+                if (loadedModule == null || loadedModule.ImageBase != startAddress || loadedModule.ModuleFile.imageSize != newImageSize ||
+                    (fileName != null && loadedModule.ModuleFile != moduleFile))
+                {
+                    loadedModule = new TraceLoadedModule(process, moduleFile, startAddress);
+                    loadedModule.loadTimeQPC = timeStampQPC;
+                    InsertAndSetOverlap(index + 1, loadedModule);
+                }
+
+                managedModule = FindManagedModuleAndIndex((long)startAddress, timeStampQPC, out index);
+                if (managedModule == null)
+                {
+                    managedModule = new TraceManagedModule(process, moduleFile, (long)startAddress);
+                    managedModule.loadTimeQPC = timeStampQPC;
+                    modules.Insert(index + 1, managedModule);
+                }
             }
 
             process.anyModuleLoaded = true;
@@ -7413,6 +7419,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         private TraceManagedModule FindManagedModuleAndIndex(long moduleID, long timeQPC, out int index)
         {
+            MaterializeUniversalModules();
             modules.BinarySearch((ulong)moduleID, out index, compareByKey);
             // Index now points at the last place where module.key <= moduleId;
             // Search backwards from where for a module that is loaded and in range.
@@ -7460,6 +7467,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         private TraceLoadedModule FindModuleAndIndexContainingAddress(Address address, long timeQPC, out int index, bool excludeUniversal)
         {
+            MaterializeUniversalModules();
             modules.BinarySearch((ulong)address, out index, compareByKey);
             // Index now points at the last place where module.ImageBase <= address;
             // Search backwards from where for a module that is loaded and in range.
@@ -7527,6 +7535,52 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             }
 
             // I should not have to look at entries further away
+        }
+
+        private void MaterializeUniversalModules()
+        {
+            if (pendingUniversalModules == null || pendingUniversalModules.Count == 0)
+            {
+                return;
+            }
+
+            var sorted = new List<(TraceLoadedModule Module, int Order)>(modules.Count + pendingUniversalModules.Count);
+            for (int i = 0; i < modules.Count; i++)
+            {
+                sorted.Add((modules[i], sorted.Count));
+            }
+            foreach (var module in pendingUniversalModules)
+            {
+                sorted.Add((module, sorted.Count));
+            }
+            sorted.Sort((left, right) =>
+            {
+                int comparison = left.Module.key.CompareTo(right.Module.key);
+                if (comparison == 0)
+                {
+                    comparison = (left.Module is TraceManagedModule).CompareTo(right.Module is TraceManagedModule);
+                }
+                return comparison != 0 ? comparison : left.Order.CompareTo(right.Order);
+            });
+
+            var combined = new GrowableArray<TraceLoadedModule>(sorted.Count);
+            foreach (var entry in sorted)
+            {
+                var module = entry.Module;
+                if (combined.Count > 0)
+                {
+                    var previous = combined[combined.Count - 1];
+                    ulong previousEnd = (ulong)previous.ImageBase + (uint)previous.ModuleFile.ImageSize;
+                    if (previousEnd > (ulong)module.ImageBase)
+                    {
+                        previous.overlaps = true;
+                        module.overlaps = true;
+                    }
+                }
+                combined.Add(module);
+            }
+            modules = combined;
+            pendingUniversalModules = null;
         }
         internal static readonly Func<ulong, TraceLoadedModule, int> compareByKey = delegate (ulong x, TraceLoadedModule y)
         {
@@ -7760,6 +7814,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         void IFastSerializable.ToStream(Serializer serializer)
         {
+            MaterializeUniversalModules();
             serializer.Write(process);
             serializer.Log("<WriteCollection count=\"" + modules.Count + "\">\r\n");
             serializer.Write(modules.Count);
@@ -7869,6 +7924,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         private TraceProcess process;
         private GrowableArray<TraceLoadedModule> modules;               // Contains unmanaged modules sorted by key
+        private List<TraceLoadedModule> pendingUniversalModules;
         private TraceModuleFile jitHelperModuleFile;
         private List<UniversalMappingLifetime> universalMappings;
         private HashSet<TraceLoadedModule> universalModuleRecords;
