@@ -6696,6 +6696,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         internal TraceThread GetOrCreateThread(int threadID, long timeQPC, TraceProcess process, bool isThreadCreateEvent = false)
         {
             TraceThread retThread = GetThread(threadID, timeQPC);
+            bool inferredReuse = false;
 
             // ThreadIDs are machine wide, however, they are also reused. Thus GetThread CAN give you an OLD thread IF
             // we are missing thread Death and creation events (thus silently it gets reused on another process). This
@@ -6708,6 +6709,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             if (process != null && process.ProcessID != -1 && retThread != null && retThread.process.ProcessID != -1 && process != retThread.process)
             {
                 retThread = null;
+                inferredReuse = true;
             }
 
             if (retThread == null || isThreadCreateEvent)
@@ -6720,7 +6722,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 retThread = new TraceThread(threadID, process, (ThreadIndex)threads.Count);
-                if (isThreadCreateEvent)
+                if (isThreadCreateEvent || inferredReuse)
                 {
                     retThread.startTimeQPC = timeQPC;
                 }
@@ -7131,7 +7133,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         internal TraceLoadedModule GetLoadedModule(string fileName, long timeQPC)
         {
-            return GetLoadedModuleAtTime(fileName, timeQPC);
+            return GetLoadedModuleAtTime(fileName, timeQPC, false) ?? GetLoadedModuleAtTime(fileName, timeQPC);
         }
 
         // #ModuleHandlersCalledFromTraceLog
@@ -7232,7 +7234,10 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 Process.Log.CodeAddresses.ForAllUnresolvedCodeAddressesInRange(process, data.ImageBase, data.ImageSize, false,
                     delegate (ref Microsoft.Diagnostics.Tracing.Etlx.TraceCodeAddresses.CodeAddressInfo info)
                     {
-                        info.SetModuleFileIndex(moduleFile);
+                        if (!(process.Log.universalConverter?.HasLiveMapping(process, info.Address) ?? false))
+                        {
+                            info.SetModuleFileIndex(moduleFile);
+                        }
                     });
             }
             CheckClassInvarients();
@@ -7540,9 +7545,9 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         internal TraceLoadedModule GetLegacyModuleContainingAddress(Address address, long timeQPC) =>
             FindModuleAndIndexContainingAddress(address, timeQPC, out _, true);
 
-        internal TraceLoadedModule GetLiveModuleContainingAddress(Address address)
+        internal TraceLoadedModule GetLiveModuleContainingAddress(Address address, bool includeUniversal = true)
         {
-            if (universalMappings != null && process.endTimeQPC == long.MaxValue)
+            if (includeUniversal && universalMappings != null && process.endTimeQPC == long.MaxValue)
             {
                 for (int i = universalMappings.Count - 1; i >= 0; --i)
                 {
@@ -10248,6 +10253,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 methodOrProcessOrIlMapIndex = -2 - ((int)processIndex);      // Encode process index to make it unambiguous with a method index.
                 InclusiveCount = 0;
                 optimizationTier = Parsers.Clr.OptimizationTier.Unknown;
+                skipLiveUniversalLookup = false;
                 Debug.Assert(GetProcessIndex(null) == processIndex);
             }
 
@@ -10319,7 +10325,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 TraceProcess process = codeAddresses.log.Processes[GetProcessIndex(codeAddresses)];
-                TraceLoadedModule loadedModule = process.LoadedModules.GetLiveModuleContainingAddress(Address);
+                TraceLoadedModule loadedModule = process.LoadedModules.GetLiveModuleContainingAddress(Address, !skipLiveUniversalLookup);
                 if (loadedModule != null)
                 {
                     SetModuleFileIndex(loadedModule.ModuleFile);
@@ -10416,6 +10422,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             internal ModuleFileIndex moduleFileIndex;
 
             internal OptimizationTier optimizationTier;
+            internal bool skipLiveUniversalLookup;
         }
 
         private ILMapIndex UnloadILMapForMethod(MethodIndex methodIndex, MethodLoadUnloadVerboseTraceData data)

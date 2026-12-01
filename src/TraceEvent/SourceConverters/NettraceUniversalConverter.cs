@@ -448,6 +448,12 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             }
         }
 
+        internal bool HasLiveMapping(TraceProcess process, ulong address)
+        {
+            return _mappingStates.TryGetValue(process, out ProcessMappingState state) &&
+                state.FindNewestGenerationContaining(address) != null;
+        }
+
         /// <summary>
         /// Preserve the ownership of samples seen before a mapping change. Later samples get fresh code addresses,
         /// allowing overlays and partial unloads to change ownership independently at each address.
@@ -464,6 +470,11 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
 
             foreach (CodeAddressIndex codeAddressIndex in taken)
             {
+                if (traceLog.IsRealTime)
+                {
+                    // This index belongs to the old timeline, including an unmapped gap.
+                    traceLog.CodeAddresses.codeAddresses.UnderlyingArray[(int)codeAddressIndex].skipLiveUniversalLookup = true;
+                }
                 MappingGeneration owner = state.FindNewestGenerationContaining(traceLog.CodeAddresses.Address(codeAddressIndex));
                 if (owner != null)
                 {

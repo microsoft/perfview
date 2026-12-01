@@ -165,6 +165,35 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public void ReopenedThreadHistoryPreservesInferredProcessReuseBoundary()
+        {
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(true, reuseAtExit: true,
+                reuseThreadId: true, includeSampleBeforeExit: true)))
+            using (var etlx = new MemoryStream())
+            {
+                TraceLog.CreateFromEventPipeEventSources(new EventPipeEventSource(stream),
+                    new IOStreamStreamWriter(etlx, SerializationSettings.Default, leaveOpen: true), null);
+                etlx.Position = 0;
+                using (var log = new TraceLog(etlx))
+                {
+                    var oldProcess = log.Processes.GetProcess(ReusePid, 799);
+                    var newProcess = log.Processes.GetProcess(ReusePid, 950);
+                    Assert.NotSame(oldProcess, newProcess);
+                    var found = new HashSet<long>();
+                    foreach (TraceEvent data in log.Events)
+                    {
+                        if (data.ProcessID == ReusePid && (data.TimeStampQPC == 799 || data.TimeStampQPC == 950))
+                        {
+                            Assert.Same(data.TimeStampQPC == 799 ? oldProcess : newProcess, data.Thread().Process);
+                            found.Add(data.TimeStampQPC);
+                        }
+                    }
+                    Assert.Equal(2, found.Count);
+                }
+            }
+        }
+
+        [Fact]
         public void ReusedPathAndAddressPreserveGenerationSymbolMetadata()
         {
             using (var stream = new MemoryStream(BuildLifecycleNettrace(true, includeSymbolMetadata: true)))
@@ -489,6 +518,56 @@ namespace TraceEventTests
                 Assert.NotEqual(CodeAddressIndex.Invalid, overlayIndex);
                 Assert.Equal("old.so", log.CodeAddresses.ModuleFile(oldIndex).FilePath);
                 Assert.Equal("new.so", log.CodeAddresses.ModuleFile(overlayIndex).FilePath);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public unsafe void LiveGapFrameDoesNotAcquireLaterUniversalModule(bool hasNativeImage)
+        {
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(true, includeNativeBeforeMapping: true, distinctModules: true)))
+            using (var source = new EventPipeEventSource(stream))
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            {
+                typeof(TraceLog).GetProperty("IsRealTime").SetValue(log, true);
+                log.rawEventSourceToConvert = source;
+                log._QPCFreq = 1000;
+                log._syncTimeQPC = 1;
+                log._syncTimeUTC = new DateTime(2020, 1, 1);
+                log.sessionStartTimeQPC = 1;
+                var converter = new NettraceUniversalConverter();
+                var systems = new UniversalSystemTraceEventParser(source);
+                systems.ProcessCreate += data =>
+                {
+                    if (hasNativeImage && data.ProcessID == ReusePid && data.TimeStampQPC == 100)
+                    {
+                        var process = log.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                        LoadTestImage(process.LoadedModules, TraceEventOpcode.Start, data.TimeStampQPC, Base, 0x100, "native.so");
+                    }
+                };
+                var parser = new UniversalEventsTraceEventParser(source);
+                CodeAddressIndex gap = CodeAddressIndex.Invalid;
+                bool checkedGap = false;
+                parser.cpu += data =>
+                {
+                    if (data.ProcessID == ReusePid && data.TimeStampQPC == 150)
+                    {
+                        var process = log.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                        gap = log.CodeAddresses.GetOrCreateCodeAddressIndex(process, Base + 0x40);
+                    }
+                    else if (data.ProcessID == ReusePid && data.TimeStampQPC == 300 && !checkedGap)
+                    {
+                        Assert.NotEqual(CodeAddressIndex.Invalid, gap);
+                        var file = log.CodeAddresses.ModuleFile(gap);
+                        if (hasNativeImage) { Assert.Equal("native.so", file.FilePath); }
+                        else { Assert.Null(file); }
+                        checkedGap = true;
+                    }
+                };
+                converter.BeforeProcess(log, source);
+                source.Process();
+                Assert.True(checkedGap);
             }
         }
 
@@ -895,8 +974,83 @@ namespace TraceEventTests
             }
         }
 
+        [Fact]
+        public unsafe void NativeUnloadDoesNotClaimLiveUniversalOverlay()
+        {
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(true, distinctModules: true, includeRundownSample: true)))
+            using (var source = new EventPipeEventSource(stream))
+            using (var etlx = new MemoryStream())
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            {
+                log.rawEventSourceToConvert = source;
+                log.options = new TraceLogOptions();
+                var systems = new UniversalSystemTraceEventParser(source);
+                systems.ProcessCreate += data =>
+                {
+                    if (data.ProcessID == ReusePid)
+                    {
+                        var process = log.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                        LoadTestImage(process.LoadedModules, TraceEventOpcode.Start, data.TimeStampQPC, Base, 0x200, "native.so");
+                    }
+                };
+                var samples = new UniversalEventsTraceEventParser(source);
+                bool unloaded = false;
+                samples.cpu += data =>
+                {
+                    if (!unloaded && data.ProcessID == ReusePid && data.TimeStampQPC == 399)
+                    {
+                        var process = log.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                        LoadTestImage(process.LoadedModules, TraceEventOpcode.Stop, data.TimeStampQPC, Base, 0x200, "native.so", false);
+                        unloaded = true;
+                    }
+                };
+                using (var writer = new IOStreamStreamWriter(etlx, SerializationSettings.Default, leaveOpen: true))
+                using (var serializer = new Serializer(writer, log)) { }
+                Assert.True(unloaded);
+                etlx.Position = 0;
+                using (var converted = new TraceLog(etlx))
+                {
+                    var found = new Dictionary<ulong, string>();
+                    foreach (TraceEvent data in converted.Events)
+                    {
+                        if (data.ProcessID == ReusePid && data.CallStack() != null &&
+                            (data.TimeStampQPC == 299 || data.TimeStampQPC == 300))
+                        {
+                            var frame = data.CallStack().CodeAddress;
+                            if (frame.Address == Base + 0x100 || frame.Address == Base + 0x40)
+                            {
+                                found[frame.Address] = frame.ModuleName;
+                            }
+                        }
+                    }
+                    Assert.Equal("native.so", found[Base + 0x100]);
+                    Assert.Equal("new.so", found[Base + 0x40]);
+                }
+            }
+        }
+
+        [Fact]
+        public unsafe void ClrNativeImageLookupPrefersLegacyModule()
+        {
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            {
+                log._QPCFreq = 1000;
+                log._syncTimeQPC = 1;
+                log._syncTimeUTC = new DateTime(2020, 1, 1);
+                log.sessionStartTimeQPC = 1;
+                var modules = log.Processes.GetOrCreateProcess(10, 1).LoadedModules;
+                var native = LoadTestImage(modules, TraceEventOpcode.Start, 2, 0x100000, 0x100, "shared.so");
+                modules.UniversalMapping("shared.so", 0x200000, 0x2000ff, 3, null, true,
+                    out var universal, out var universalManaged);
+                modules.RecordUniversalMapping(0x200000, 0x2000ff, 3, universal, universalManaged);
+                Assert.Same(native, modules.GetLoadedModule("shared.so", 4L).ModuleFile);
+                LoadTestImage(modules, TraceEventOpcode.Stop, 5, 0x100000, 0x100, "shared.so", false);
+                Assert.Same(universal, modules.GetLoadedModule("shared.so", 6L));
+            }
+        }
+
         private static unsafe TraceModuleFile LoadTestImage(TraceLoadedModules modules, TraceEventOpcode opcode,
-            long time, ulong address, ulong size, string name)
+            long time, ulong address, ulong size, string name, bool isLoad = true)
         {
             byte[] payload = new byte[64];
             Buffer.BlockCopy(BitConverter.GetBytes(address), 0, payload, 0, 8);
@@ -914,7 +1068,7 @@ namespace TraceEventTests
                     Guid.Empty, "Kernel", null);
                 image.eventRecord = &record;
                 image.userData = record.UserData;
-                return modules.ImageLoadOrUnload(image, true, name);
+                return modules.ImageLoadOrUnload(image, isLoad, name);
             }
         }
 
