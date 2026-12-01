@@ -418,7 +418,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                                                 {
                                                                     valueName = valueText;
                                                                 }
-                                                                string stringId = $"map_{enumName}{valueName}";
+                                                                string stringId = GetMapStringId(enumName, value, valueName, enumLocalizations);
 
                                                                 mw.WriteStartElement("map");
                                                                 mw.WriteAttributeString("value", $"0x{value:x}");
@@ -789,6 +789,36 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             {
                 eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
             }
+        }
+
+        /// <summary>
+        /// Returns the string id for the text of a map entry, unique among the ids in 'localizations' that hold other
+        /// text.  The id is built from the text, except for text that is only whitespace: whitespace such as a line feed
+        /// would break the message reference, so that id is built from the entry's value.
+        /// </summary>
+        internal static string GetMapStringId(string mapName, int value, string text, List<KeyValuePair<string, string>> localizations)
+        {
+            string id = text.Trim().Length != 0 ? $"map_{mapName}{text}" : $"map_{mapName}_0x{value:x}";
+            string uniqueId = id;
+            for (int suffix = 2; IsStringIdUsedForOtherText(localizations, uniqueId, text); suffix++)
+            {
+                uniqueId = id + "_" + suffix.ToString();
+            }
+
+            return uniqueId;
+        }
+
+        private static bool IsStringIdUsedForOtherText(List<KeyValuePair<string, string>> localizations, string id, string text)
+        {
+            foreach (var localization in localizations)
+            {
+                if (localization.Key == id && localization.Value != text)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>
