@@ -176,16 +176,7 @@ namespace TraceEventTests
         [WindowsFact]
         public void GetManifestForRegisteredProvider_UsesWinmetaOpcodeNames()
         {
-            // Written out here rather than taken from RegisteredTraceEventParser so that a mistake in its table is caught.
-            var winmetaOpcodes = new HashSet<string>
-            {
-                "win:Info", "win:Start", "win:Stop", "win:DC_Start", "win:DC_Stop",
-                "win:Extension", "win:Reply", "win:Resume", "win:Suspend", "win:Send", "win:Receive",
-            };
-            for (int opcode = 241; opcode <= 255; opcode++)
-            {
-                winmetaOpcodes.Add("win:ReservedOpcode" + opcode);
-            }
+            var winmetaOpcodes = new HashSet<string>(ReadWinmeta("opcode").Values);
 
             // Each provider, with the winmeta opcode it is here for.
             var providers = new[]
@@ -255,6 +246,16 @@ namespace TraceEventTests
             }
 
             Assert.True(whitespaceTexts > 0, "Expected a map entry whose text is only whitespace");
+        }
+
+        /// <summary>
+        /// Test that WinmetaNames holds exactly the opcodes and levels that winmeta.xml defines.
+        /// </summary>
+        [Fact]
+        public void WinmetaNames_MatchesWinmetaXml()
+        {
+            Assert.Equal(ReadWinmeta("opcode").OrderBy(o => o.Key), WinmetaNames.Opcodes.OrderBy(o => o.Key));
+            Assert.Equal(ReadWinmeta("level").OrderBy(l => l.Key), WinmetaNames.Levels.OrderBy(l => l.Key));
         }
 
         [Fact]
@@ -581,6 +582,25 @@ namespace TraceEventTests
         }
 
         /// <summary>
+        /// Returns the elements of one kind ("opcode" or "level") that winmeta.xml defines, value to name.  The test
+        /// project copies src\related\EventRegister\winmeta.xml to inputs\winmeta.xml.
+        /// </summary>
+        private static Dictionary<int, string> ReadWinmeta(string kind)
+        {
+            var winmeta = new XmlDocument();
+            winmeta.Load(@".\inputs\winmeta.xml");
+
+            var elements = new Dictionary<int, string>();
+            foreach (XmlElement element in winmeta.SelectNodes($"//*[local-name()='{kind}']"))
+            {
+                elements.Add(int.Parse(element.GetAttribute("value")), element.GetAttribute("name"));
+            }
+
+            Assert.NotEmpty(elements);
+            return elements;
+        }
+
+        /// <summary>
         /// Asserts that every event level in the provider's manifest is a winmeta.xml name or declared in its levels, and
         /// that some event uses 'expectedLevel'.  Returns the declared levels, name to value.
         /// </summary>
@@ -602,12 +622,15 @@ namespace TraceEventTests
 
             // The level name each event should have, from the level TDH reports for it.  Events can share an Id and
             // Version, so each key holds the names of all of them.
+            Dictionary<int, string> winmetaLevels = ReadWinmeta("level");
             var expectedEventLevels = new Dictionary<string, HashSet<string>>();
             foreach (var descriptor in GetManifestEventDescriptors(TraceEventProviders.GetProviderGuidByName(providerName)))
             {
-                string expectedName = descriptor.Level < s_winmetaLevelNames.Length
-                    ? s_winmetaLevelNames[descriptor.Level]
-                    : declaredLevels.First(level => level.Value == descriptor.Level.ToString()).Key;
+                string expectedName;
+                if (!winmetaLevels.TryGetValue(descriptor.Level, out expectedName))
+                {
+                    expectedName = declaredLevels.First(level => level.Value == descriptor.Level.ToString()).Key;
+                }
 
                 string key = descriptor.Id + "/" + descriptor.Version;
                 HashSet<string> names;
@@ -852,14 +875,5 @@ namespace TraceEventTests
         private static readonly int EventPropertyInfoSize = Marshal.SizeOf(typeof(RegisteredTraceEventParser.EVENT_PROPERTY_INFO));
         private static readonly int EventMapInfoEntryArrayOffset = (int)Marshal.OffsetOf(typeof(RegisteredTraceEventParser.EVENT_MAP_INFO), "MapEntryArray");
         private static readonly int EventMapEntrySize = Marshal.SizeOf(typeof(RegisteredTraceEventParser.EVENT_MAP_ENTRY));
-
-        // winmeta.xml's level names, indexed by level.  Written out here rather than taken from RegisteredTraceEventParser
-        // so that a mistake in its table is caught.
-        private static readonly string[] s_winmetaLevelNames =
-        {
-            "win:LogAlways", "win:Critical", "win:Error", "win:Warning", "win:Informational", "win:Verbose",
-            "win:ReservedLevel6", "win:ReservedLevel7", "win:ReservedLevel8", "win:ReservedLevel9", "win:ReservedLevel10",
-            "win:ReservedLevel11", "win:ReservedLevel12", "win:ReservedLevel13", "win:ReservedLevel14", "win:ReservedLevel15",
-        };
     }
 }

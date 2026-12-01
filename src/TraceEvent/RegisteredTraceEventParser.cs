@@ -314,8 +314,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 }
                             }
 
-                            // Ensure opcode name is unique.  winmeta.xml's opcodes keep winmeta.xml's names (see GetWinmetaOpcodeName).
-                            bool isWinmetaOpcode = IsWinmetaOpcode(eventInfo->EventDescriptor.Opcode);
+                            // Ensure opcode name is unique.  winmeta.xml's opcodes keep winmeta.xml's names (see WinmetaNames).
+                            bool isWinmetaOpcode = WinmetaNames.IsOpcode(eventInfo->EventDescriptor.Opcode);
                             int opcodeNumForName;
                             if (!isWinmetaOpcode && opcodeNames.TryGetValue(opcodeName, out opcodeNumForName) && opcodeNumForName != eventInfo->EventDescriptor.Opcode)
                             {
@@ -367,7 +367,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             {
                                 if (isWinmetaOpcode)
                                 {
-                                    opcodeId = GetWinmetaOpcodeName(eventInfo->EventDescriptor.Opcode);
+                                    opcodeId = WinmetaNames.GetOpcodeName(eventInfo->EventDescriptor.Opcode);
                                 }
                                 else
                                 {
@@ -875,27 +875,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             return false;
         }
 
-        /// <summary>
-        /// Returns true if winmeta.xml defines 'opcode' (0-9 and 240-255), so a provider cannot declare it.
-        /// </summary>
-        private static bool IsWinmetaOpcode(byte opcode)
-        {
-            return opcode < s_winmetaOpcodeNames.Length || opcode >= 240;
-        }
-
-        /// <summary>
-        /// Returns winmeta.xml's name for 'opcode', which IsWinmetaOpcode must be true for.
-        /// </summary>
-        private static string GetWinmetaOpcodeName(byte opcode)
-        {
-            if (opcode < s_winmetaOpcodeNames.Length)
-            {
-                return s_winmetaOpcodeNames[opcode];
-            }
-
-            return opcode == 240 ? "win:Receive" : "win:ReservedOpcode" + opcode.ToString();
-        }
-
         private static string MakeLegalIdentifier(string name)
         {
             // TODO FIX NOW beef this up.
@@ -1006,9 +985,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// </summary>
         private static string GetLevelName(SortedDictionary<int, KeyValuePair<string, string>> providerLevels, byte level)
         {
-            if (level < s_winmetaLevelNames.Length)
+            if (WinmetaNames.IsLevel(level))
             {
-                return s_winmetaLevelNames[level];
+                return WinmetaNames.GetLevelName(level);
             }
 
             KeyValuePair<string, string> providerLevel;
@@ -1892,21 +1871,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
         // win:EventlogClassic in winmeta.xml: events that keep their Event Log (ReportEvent) message ids.
         private const ulong WINEVENT_KEYWORD_EVENTLOG_CLASSIC = 0x80000000000000;
-
-        // The names winmeta.xml gives opcodes 0-9, indexed by opcode.  It also defines 240 (win:Receive) and 241-255.
-        private static readonly string[] s_winmetaOpcodeNames =
-        {
-            "win:Info", "win:Start", "win:Stop", "win:DC_Start", "win:DC_Stop",
-            "win:Extension", "win:Reply", "win:Resume", "win:Suspend", "win:Send",
-        };
-
-        // The level names winmeta.xml defines, indexed by level.  6-15 are reserved but some providers use them.
-        private static readonly string[] s_winmetaLevelNames =
-        {
-            "win:LogAlways", "win:Critical", "win:Error", "win:Warning", "win:Informational", "win:Verbose",
-            "win:ReservedLevel6", "win:ReservedLevel7", "win:ReservedLevel8", "win:ReservedLevel9", "win:ReservedLevel10",
-            "win:ReservedLevel11", "win:ReservedLevel12", "win:ReservedLevel13", "win:ReservedLevel14", "win:ReservedLevel15",
-        };
         #endregion
     }
 
