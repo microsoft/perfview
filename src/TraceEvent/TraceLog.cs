@@ -1604,13 +1604,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 TraceModuleFile moduleFile;
                 lock (UniversalMappingSyncRoot)
                 {
-                    if (isLoad && data.ImageSize != 0)
-                    {
-                        ulong imageSize = (uint)data.ImageSize;
-                        ulong end = imageSize - 1 > ulong.MaxValue - data.ImageBase
-                            ? ulong.MaxValue : data.ImageBase + imageSize - 1;
-                        universalConverter?.OnNativeModuleLoad(this, imageProcess, data.ImageBase, end, data.TimeStampQPC);
-                    }
                     moduleFile = imageProcess.LoadedModules.ImageLoadOrUnload(data, isLoad, fileName);
                 }
                 // TODO review:  is using the timestamp the best way to make the association
@@ -2943,7 +2936,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         var nextStackInfo = stackInfo.NextEventWithUserKey;
                         stackInfo.NextEventWithUserKey = null;
 
-                        stackInfo.LogUserStackFragment(callStack, this);
+                        // This definition was interned for this event, unlike shared exit-from-kernel fragments.
+                        stackInfo.LogUserStackFragment(callStack, this, trackPendingUser: true);
                         stackInfo = nextStackInfo;
                     }
                 }
@@ -3017,6 +3011,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             {
                 Debug.Assert(IsDead);
                 UserModeStackIndex = CallStackIndex.Invalid;
+                HasEmittedStack = false;
                 EventIndex = eventIndex;
                 Thread = thread;
                 BlockingEventIndex = blockingEventIndex;
@@ -3105,11 +3100,15 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             /// <summary>
             ///
             /// </summary>
-            public void LogUserStackFragment(CallStackIndex userModeStackIndex, TraceLog eventLog)
+            public void LogUserStackFragment(CallStackIndex userModeStackIndex, TraceLog eventLog, bool trackPendingUser = false)
             {
                 Debug.Assert(!IsDead);
                 //Debug.Assert(UserModeStackIndex == CallStackIndex.Invalid);
                 UserModeStackIndex = userModeStackIndex;
+                if (trackPendingUser && KernelModeStackKey != 0 && KernelStackFrames.Count == 0)
+                {
+                    eventLog.universalConverter?.OnIncompleteStackFragment(eventLog, this, userFragment: true);
+                }
                 bool emitted = EmitStackForEventIfReady(eventLog);
                 //Debug.Assert((emitted && IsDead) || KernelModeStackKey != 0);   // Only not having the kernel stack def can be left
             }
@@ -3161,6 +3160,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     // if we have a kernel stack or there is no kernel stack, then we can emit it
                     if (hasKernelStack || KernelModeStackKey == 0)
                     {
+                        HasEmittedStack = true;
 
                         // If the userModeStack is negative, that means it represents a thread (since we know it can't be
                         // Invalid (which is also negative).   This means the ENTIRE stack is just the thread, which means
@@ -3238,9 +3238,18 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
             }
 
+            internal void ReplaceTakenUserFrames(TraceLog log, TraceProcess owner, HashSet<CodeAddressIndex> taken)
+            {
+                if (UserModeStackIndex >= 0)
+                {
+                    UserModeStackIndex = log.CallStacks.ReplaceTakenCodeAddresses(UserModeStackIndex, owner, taken);
+                }
+            }
+
             // Stuff about the event itself.
             internal EventIndex EventIndex { get; private set; } // We remember the event index for this stack mostly so we can know when this entry is
             internal long EventTimeStampQPC { get; private set; }
+            internal bool HasEmittedStack { get; private set; }
 
             /// <summary>
             /// We track the stacks for when CSwitches block, this is the CSWITCH event where that blocking happened.
@@ -7134,6 +7143,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 dataFileName = data.FileName;
             }
 
+            if (isLoad && data.Opcode != TraceEventOpcode.DataCollectionStart && data.ImageSize != 0)
+            {
+                ulong imageSize = (uint)data.ImageSize;
+                ulong end = imageSize - 1 > ulong.MaxValue - data.ImageBase
+                    ? ulong.MaxValue : data.ImageBase + imageSize - 1;
+                process.Log.universalConverter?.OnNativeModuleLoad(process.Log, process, data.ImageBase, end, data.TimeStampQPC);
+            }
             TraceLoadedModule module = FindModuleAndIndexContainingAddress(data.ImageBase, data.TimeStampQPC, out index, true);
             if (module == null)
             {
@@ -7483,6 +7499,11 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 Debug.Assert(candidateModule.key == (ulong)moduleID);
+                if (IsUniversalModule(candidateModule))
+                {
+                    --index;
+                    continue;
+                }
 
                 // We keep managed modules after unmanaged modules
                 TraceManagedModule managedModule = candidateModule as TraceManagedModule;

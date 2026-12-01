@@ -329,6 +329,32 @@ namespace TraceEventTests
             }
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void UniversalMappingDoesNotShadowClrModuleId(bool universalExpired)
+        {
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            {
+                var modules = log.Processes.GetOrCreateProcess(10, 1).LoadedModules;
+                var clr = modules.GetOrCreateManagedModule(0x12345000, 1);
+                modules.UniversalMapping("universal", 0x12345000, 0x123450ff, 2, null, true,
+                    out var module, out var managed);
+                modules.RecordUniversalMapping(0x12345000, 0x123450ff, 2, module, managed);
+                if (universalExpired)
+                {
+                    managed.unloadTimeQPC = 3;
+                }
+                Assert.Same(clr, modules.GetOrCreateManagedModule(0x12345000, 4));
+                modules.UniversalMapping("other", 0x45670000, 0x456700ff, 2, null, true,
+                    out var other, out var otherManaged);
+                modules.RecordUniversalMapping(0x45670000, 0x456700ff, 2, other, otherManaged);
+                var newlyTrackedClr = modules.GetOrCreateManagedModule(0x45670000, 4);
+                Assert.NotSame(otherManaged, newlyTrackedClr);
+                Assert.Same(newlyTrackedClr, modules.GetOrCreateManagedModule(0x45670000, 4));
+            }
+        }
+
         [Fact]
         public unsafe void NativeImageLoadDoesNotMutateUniversalModule()
         {
@@ -828,6 +854,71 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public unsafe void NativeRundownPreservesSamplesBeforeItsRecord()
+        {
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(true, distinctModules: true, includeRundownSample: true)))
+            using (var source = new EventPipeEventSource(stream))
+            using (var etlx = new MemoryStream())
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            {
+                log.rawEventSourceToConvert = source;
+                log.options = new TraceLogOptions();
+                var parser = new UniversalEventsTraceEventParser(source);
+                bool added = false;
+                parser.cpu += data =>
+                {
+                    if (!added && data.ProcessID == ReusePid && data.TimeStampQPC == 300)
+                    {
+                        var process = log.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                        LoadTestImage(process.LoadedModules, TraceEventOpcode.DataCollectionStart, data.TimeStampQPC, Base, 0x200, "native.so");
+                        added = true;
+                    }
+                };
+                using (var writer = new IOStreamStreamWriter(etlx, SerializationSettings.Default, leaveOpen: true))
+                using (var serializer = new Serializer(writer, log)) { }
+                Assert.True(added);
+                etlx.Position = 0;
+                using (var converted = new TraceLog(etlx))
+                {
+                    bool found = false;
+                    foreach (TraceEvent data in converted.Events)
+                    {
+                        if (data.ProcessID == ReusePid && data.TimeStampQPC == 299 &&
+                            data.CallStack()?.CodeAddress.Address == Base + 0x100)
+                        {
+                            Assert.Equal("native.so", data.CallStack().CodeAddress.ModuleName);
+                            found = true;
+                        }
+                    }
+                    Assert.True(found);
+                }
+            }
+        }
+
+        private static unsafe TraceModuleFile LoadTestImage(TraceLoadedModules modules, TraceEventOpcode opcode,
+            long time, ulong address, ulong size, string name)
+        {
+            byte[] payload = new byte[64];
+            Buffer.BlockCopy(BitConverter.GetBytes(address), 0, payload, 0, 8);
+            Buffer.BlockCopy(BitConverter.GetBytes(size), 0, payload, 8, 8);
+            fixed (byte* bytes = payload)
+            {
+                var record = new TraceEventNativeMethods.EVENT_RECORD();
+                record.EventHeader.Flags = TraceEventNativeMethods.EVENT_HEADER_FLAG_64_BIT_HEADER;
+                record.EventHeader.Version = 2;
+                record.EventHeader.Opcode = (byte)opcode;
+                record.EventHeader.TimeStamp = time;
+                record.UserData = (IntPtr)bytes;
+                record.UserDataLength = (ushort)payload.Length;
+                var image = new ImageLoadTraceData(null, 0, 0, "Image", Guid.Empty, (int)opcode, "Load",
+                    Guid.Empty, "Kernel", null);
+                image.eventRecord = &record;
+                image.userData = record.UserData;
+                return modules.ImageLoadOrUnload(image, true, name);
+            }
+        }
+
+        [Fact]
         public void NativeLoadDoesNotBackdateIntoUnknownGap()
         {
             using (var stream = new MemoryStream(BuildLifecycleNettrace(true, includeNativeReusedSample: true)))
@@ -981,6 +1072,58 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public unsafe void SameTimeMappingRebindsPendingUserDefinitions()
+        {
+            using (var stream = new MemoryStream(BuildLifecycleNettrace(true, includeKernelSameTime: true)))
+            using (var source = new EventPipeEventSource(stream))
+            using (var log = (TraceLog)Activator.CreateInstance(typeof(TraceLog), nonPublic: true))
+            {
+                log.pointerSize = 8;
+                var converter = new NettraceUniversalConverter();
+                log.universalConverter = converter;
+                var parser = new UniversalEventsTraceEventParser(source);
+                var pending = new List<TraceLog.IncompleteStack>();
+                CodeAddressIndex oldUser = CodeAddressIndex.Invalid;
+                parser.cpu += data =>
+                {
+                    if (pending.Count == 0 && data.ProcessID == ReusePid && data.TimeStampQPC == 300)
+                    {
+                        var process = log.Processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                        var thread = log.Threads.GetOrCreateThread(data.ThreadID, data.TimeStampQPC, process);
+                        for (int i = 0; i < 2; i++)
+                        {
+                            var incomplete = new TraceLog.IncompleteStack();
+                            incomplete.Initialize((EventIndex)(10000 + i), thread, EventIndex.Invalid, data.TimeStampQPC);
+                            incomplete.LogKernelStackFragment((ulong)(10 + i), log);
+                            var address = log.CodeAddresses.GetOrCreateCodeAddressIndex(process, 0x12345000);
+                            if (i == 0) { oldUser = address; }
+                            Assert.Equal(oldUser, address);
+                            var user = log.CallStacks.InternCallStackIndex(address, TraceCallStacks.GetRootForThread(thread.ThreadIndex));
+                            incomplete.LogUserStackFragment(user, log, trackPendingUser: true);
+                            pending.Add(incomplete);
+                        }
+                    }
+                };
+                converter.BeforeProcess(log, source);
+                source.Process();
+                Assert.Equal(2, pending.Count);
+                var firstUser = log.CallStacks.CodeAddressIndex(pending[0].UserModeStackIndex);
+                Assert.NotEqual(oldUser, firstUser);
+                Assert.Equal(firstUser, log.CallStacks.CodeAddressIndex(pending[1].UserModeStackIndex));
+                Assert.Equal(0, log.CodeAddresses.codeAddresses[(int)oldUser].InclusiveCount);
+                Assert.Equal(2, log.CodeAddresses.codeAddresses[(int)firstUser].InclusiveCount);
+                for (int i = 0; i < pending.Count; i++)
+                {
+                    pending[i].KernelModeStackKey = 0;
+                    ulong kernel = Base + 0x40;
+                    Assert.True(pending[i].LogKernelStackFragment(&kernel, 1, 8, 301, log));
+                    var completed = log.GetCallStackIndexForEventIndex((EventIndex)(10000 + i));
+                    Assert.Equal(firstUser, log.CallStacks.CodeAddressIndex(log.CallStacks.Caller(completed)));
+                }
+            }
+        }
+
+        [Fact]
         public void RejectedLiveStackDoesNotReplaceAcceptedStackAtMappingChange()
         {
             const EventIndex eventIndex = (EventIndex)10000;
@@ -1045,19 +1188,39 @@ namespace TraceEventTests
                 var afterConverter = new UniversalSystemTraceEventParser(source);
                 afterConverter.ProcessMapping += _ => mapped.Set();
                 Task processing = Task.Run(source.Process);
+                bool arrivedInTime = false;
+                bool mappedWhileLocked = false;
+                bool completedInTime = false;
                 try
                 {
-                    Assert.True(arrived.Wait(TimeSpan.FromSeconds(10)));
-                    lock (log.UniversalMappingSyncRoot)
+                    arrivedInTime = arrived.Wait(TimeSpan.FromSeconds(10));
+                    if (arrivedInTime)
                     {
-                        proceed.Set();
-                        Assert.False(mapped.Wait(TimeSpan.FromMilliseconds(250)));
-                        converter.ClearRecentStacks();
+                        lock (log.UniversalMappingSyncRoot)
+                        {
+                            proceed.Set();
+                            mappedWhileLocked = mapped.Wait(TimeSpan.FromMilliseconds(250));
+                            converter.ClearRecentStacks();
+                        }
                     }
                 }
-                finally { proceed.Set(); }
-                Assert.Same(processing, await Task.WhenAny(processing, Task.Delay(TimeSpan.FromSeconds(10))));
-                await processing;
+                finally
+                {
+                    proceed.Set();
+                    if (!arrivedInTime)
+                    {
+                        source.StopProcessing();
+                    }
+                    completedInTime = await Task.WhenAny(processing, Task.Delay(TimeSpan.FromSeconds(10))) == processing;
+                    if (!completedInTime)
+                    {
+                        source.StopProcessing();
+                    }
+                    await processing;
+                }
+                Assert.True(arrivedInTime);
+                Assert.False(mappedWhileLocked);
+                Assert.True(completedInTime);
                 Assert.True(mapped.IsSet);
             }
         }
@@ -1139,7 +1302,7 @@ namespace TraceEventTests
             bool includeSameTimeUnloads = false, bool includeFinalOverlays = false, bool unloadAtExit = false,
             bool reuseAtExit = false, bool includeSymbolMetadata = false, bool reuseThreadId = false,
             bool includeNativeReusedSample = false, bool includeKernelSameTime = false, bool includeNativeBeforeMapping = false,
-            bool includeSampleBeforeExit = false)
+            bool includeSampleBeforeExit = false, bool includeRundownSample = false)
         {
             const int unloadMetadataId = 5;
             const int exitMetadataId = 6;
@@ -1172,7 +1335,7 @@ namespace TraceEventTests
                 w.WriteThreadEntry(5, 400, 40);
                 if (includeKernelSameTime) { w.WriteThreadEntry(6, 600, 0); }
             });
-            ulong[] addresses = { Base, Base + 0x40, Base + 0x4f, Base + 0x50, Base + 0x5f, Base + 0x60, Base + 0x80, ulong.MaxValue - 1, ulong.MaxValue, 0x12345000 };
+            ulong[] addresses = { Base, Base + 0x40, Base + 0x4f, Base + 0x50, Base + 0x5f, Base + 0x60, Base + 0x80, ulong.MaxValue - 1, ulong.MaxValue, 0x12345000, Base + 0x100 };
             writer.WriteBlock(5, w =>
             {
                 w.Write(1);
@@ -1266,6 +1429,10 @@ namespace TraceEventTests
                 if (distinctModules)
                 {
                     Sample(1, 299, Base + 0x40);
+                }
+                if (includeRundownSample)
+                {
+                    Sample(1, 299, Base + 0x100);
                 }
                 if (includeAddressEvents)
                 {

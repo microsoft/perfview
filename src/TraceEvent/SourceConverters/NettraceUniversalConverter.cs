@@ -352,34 +352,46 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             }
         }
 
-        internal void OnIncompleteStackFragment(TraceLog traceLog, TraceLog.IncompleteStack stack)
+        internal void OnIncompleteStackFragment(TraceLog traceLog, TraceLog.IncompleteStack stack, bool userFragment = false)
+        {
+            bool sawProcess = false, sawKernel = false;
+            if (userFragment)
+            {
+                for (CallStackIndex cur = stack.UserModeStackIndex; cur >= 0; cur = traceLog.CallStacks.Caller(cur))
+                {
+                    RememberIncompleteStack(traceLog, stack, traceLog.CallStacks.CodeAddressIndex(cur), true, ref sawProcess, ref sawKernel);
+                }
+            }
+            else
+            {
+                foreach (CodeAddressIndex index in stack.KernelStackFrames)
+                {
+                    RememberIncompleteStack(traceLog, stack, index, false, ref sawProcess, ref sawKernel);
+                }
+            }
+        }
+
+        private void RememberIncompleteStack(TraceLog traceLog, TraceLog.IncompleteStack stack, CodeAddressIndex index,
+            bool userFragment, ref bool sawProcess, ref bool sawKernel)
         {
             TraceProcess process = stack.Thread.Process;
-            bool sawProcess = false, sawKernel = false;
-            foreach (CodeAddressIndex index in stack.KernelStackFrames)
+            TraceProcess owner = traceLog.CodeAddresses.ProcessForAddress(process, traceLog.CodeAddresses.Address(index));
+            bool isKernel = owner != process;
+            if (isKernel ? sawKernel : sawProcess)
             {
-                TraceProcess owner = traceLog.CodeAddresses.ProcessForAddress(process, traceLog.CodeAddresses.Address(index));
-                bool isKernel = owner != process;
-                if (isKernel ? sawKernel : sawProcess)
-                {
-                    continue;
-                }
-                if (isKernel) { sawKernel = true; }
-                else { sawProcess = true; }
-                ProcessMappingState state = GetOrCreateMappingState(owner);
-                if (stack.EventTimeStampQPC > state.RecentIncompleteStacksQPC)
-                {
-                    state.RecentIncompleteStacks.Clear();
-                    state.RecentIncompleteStacksQPC = stack.EventTimeStampQPC;
-                }
-                if (stack.EventTimeStampQPC == state.RecentIncompleteStacksQPC)
-                {
-                    state.RecentIncompleteStacks.Add(new PendingStack(stack));
-                }
-                if (sawProcess && sawKernel)
-                {
-                    break;
-                }
+                return;
+            }
+            if (isKernel) { sawKernel = true; }
+            else { sawProcess = true; }
+            ProcessMappingState state = GetOrCreateMappingState(owner);
+            if (stack.EventTimeStampQPC > state.RecentIncompleteStacksQPC)
+            {
+                state.RecentIncompleteStacks.Clear();
+                state.RecentIncompleteStacksQPC = stack.EventTimeStampQPC;
+            }
+            if (stack.EventTimeStampQPC == state.RecentIncompleteStacksQPC)
+            {
+                state.RecentIncompleteStacks.Add(new PendingStack(stack, userFragment));
             }
         }
 
@@ -523,7 +535,17 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                         if (!pending.Stack.IsDead && pending.Stack.EventIndex == pending.EventIndex &&
                             pending.Stack.EventTimeStampQPC == pending.TimeStampQPC)
                         {
-                            pending.Stack.ReplaceTakenKernelFrames(traceLog, process, takenSet);
+                            if (pending.IsUserFragment)
+                            {
+                                if (!pending.Stack.HasEmittedStack)
+                                {
+                                    pending.Stack.ReplaceTakenUserFrames(traceLog, process, takenSet);
+                                }
+                            }
+                            else
+                            {
+                                pending.Stack.ReplaceTakenKernelFrames(traceLog, process, takenSet);
+                            }
                         }
                     }
                 }
@@ -635,16 +657,18 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
 
         private readonly struct PendingStack
         {
-            public PendingStack(TraceLog.IncompleteStack stack)
+            public PendingStack(TraceLog.IncompleteStack stack, bool isUserFragment)
             {
                 Stack = stack;
                 EventIndex = stack.EventIndex;
                 TimeStampQPC = stack.EventTimeStampQPC;
+                IsUserFragment = isUserFragment;
             }
 
             public readonly TraceLog.IncompleteStack Stack;
             public readonly EventIndex EventIndex;
             public readonly long TimeStampQPC;
+            public readonly bool IsUserFragment;
         }
 
         private struct MappingBoundary
