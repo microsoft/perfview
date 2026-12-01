@@ -240,12 +240,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     // 0xC000D01A. TdhGetManifestEventInformation looks events up by Id and Version only and returns the
                     // first event's fields for both; TdhGetAllEventsInformation returns every event of a version with its
                     // own metadata. So use the latter for the versions that contain classic events.
-                    var classicVersions = new HashSet<byte>();
+                    var allEventsVersions = new HashSet<byte>();
                     foreach (var descriptor in descriptors)
                     {
                         if ((descriptor.Keyword & WINEVENT_KEYWORD_EVENTLOG_CLASSIC) != 0)
                         {
-                            classicVersions.Add(descriptor.Version);
+                            allEventsVersions.Add(descriptor.Version);
                         }
                     }
 
@@ -255,11 +255,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                     // The enumeration also omits every version more than 11 above the last one it found
                     // (Microsoft-AppV-Client-StreamingUX 1 then 22-24, Microsoft-Windows-MSMPEG2VDEC 0 then 12). If asked
-                    // to, find them too: the Event Log API lists every event in the manifest, so read the versions it
-                    // reports that the enumeration did not. Only if it cannot read the publisher either, and the
-                    // enumeration found nothing, read every version. Their events go after the enumerated ones, grouped by
-                    // version, so that the enumerated events keep the names they get when processed in enumeration order.
-                    var missedVersions = new List<byte>();
+                    // to, find them too: read the versions that the Event Log API reports and the enumeration did not list,
+                    // or, if the Event Log API cannot list them all, every version the enumeration did not list. Their
+                    // events also go through TdhGetAllEventsInformation, after the enumerated ones and grouped by version,
+                    // so that the enumerated events keep the names they get when processed in enumeration order.
                     if (includeNonContiguousVersions)
                     {
                         var enumeratedVersions = new HashSet<byte>();
@@ -268,41 +267,24 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             enumeratedVersions.Add(descriptor.Version);
                         }
                         var eventLogVersions = GetEventLogVersions(providerGuid);
-                        if (eventLogVersions != null)
-                        {
-                            foreach (var version in eventLogVersions)
-                            {
-                                if (!enumeratedVersions.Contains(version))
-                                {
-                                    missedVersions.Add(version);
-                                }
-                            }
-                            missedVersions.Sort();
-                        }
-                        else if (descriptors.Length == 0)
-                        {
-                            for (int version = 0; version <= byte.MaxValue; version++)
-                            {
-                                missedVersions.Add((byte)version);
-                            }
-                        }
-                    }
 
-                    var missedVersionsWithEvents = new HashSet<byte>();
-                    if (missedVersions.Count != 0)
-                    {
                         var allDescriptors = new List<EVENT_DESCRIPTOR>(descriptors);
                         var reportedDescriptors = new List<EVENT_DESCRIPTOR>();
-                        foreach (var version in missedVersions)
+                        for (int version = 0; version <= byte.MaxValue; version++)
                         {
+                            if (enumeratedVersions.Contains((byte)version) || (eventLogVersions != null && !eventLogVersions.Contains((byte)version)))
+                            {
+                                continue;
+                            }
+
                             reportedDescriptors.Clear();
-                            GetAllEventsInformation(providerGuid, version, ref versionBuffer, ref versionBufferSize, versionEventInfos, reportedDescriptors);
+                            GetAllEventsInformation(providerGuid, (byte)version, ref versionBuffer, ref versionBufferSize, versionEventInfos, reportedDescriptors);
                             foreach (var reportedDescriptor in reportedDescriptors)
                             {
                                 // Only this version's events; any other version is either enumerated or read on its own.
                                 if (reportedDescriptor.Version == version)
                                 {
-                                    missedVersionsWithEvents.Add(version);
+                                    allEventsVersions.Add(reportedDescriptor.Version);
                                     allDescriptors.Add(reportedDescriptor);
                                 }
                             }
@@ -313,7 +295,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                     foreach (var descriptor in descriptors)
                     {
-                        if (descriptor.Version != loadedVersion && (classicVersions.Contains(descriptor.Version) || missedVersionsWithEvents.Contains(descriptor.Version)))
+                        if (descriptor.Version != loadedVersion && allEventsVersions.Contains(descriptor.Version))
                         {
                             loadedVersion = descriptor.Version;
                             GetAllEventsInformation(providerGuid, descriptor.Version, ref versionBuffer, ref versionBufferSize, versionEventInfos);
@@ -858,7 +840,16 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     return IntPtr.Zero;
                 }
 
-                return EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
+                IntPtr publisherMetadata = EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
+                if (publisherMetadata != IntPtr.Zero && GetPublisherGuid(publisherMetadata) != providerGuid)
+                {
+                    // The name was looked up when this process first enumerated the providers, so it may now belong to
+                    // another publisher.
+                    EvtClose(publisherMetadata);
+                    return IntPtr.Zero;
+                }
+
+                return publisherMetadata;
             }
             catch (DllNotFoundException)
             {
@@ -947,7 +938,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
         /// <summary>
         /// The event versions that the Event Log API (wevtapi) reports for the provider's manifest, as TDH sees them,
-        /// or null if the provider is not a registered Event Log publisher or wevtapi cannot read it.
+        /// or null if the provider is not a registered Event Log publisher or wevtapi cannot read all of them.
         /// </summary>
         /// <remarks>
         /// wevtapi reports win:EventlogClassic events by their whole Event Log message id (e.g. 0xC0060001) with
@@ -983,8 +974,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         if (!TryGetEventMetadataUInt32(eventMetadata, EventMetadataEventID, out id) ||
                             !TryGetEventMetadataUInt32(eventMetadata, EventMetadataEventVersion, out version))
                         {
-                            // Skip just this event rather than lose the versions of every other one.
-                            continue;
+                            // The list would be incomplete.
+                            return null;
                         }
 
                         versions.Add((byte)version);
@@ -1041,6 +1032,24 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
             value = *(uint*)variant;
             return true;
+        }
+
+        // The GUID of a publisher metadata handle, or Guid.Empty if it cannot be read.
+        private static Guid GetPublisherGuid(IntPtr publisherMetadata)
+        {
+            // EVT_VARIANT (EvtVarTypeGuid: the value is a pointer to the GUID, which follows it in the buffer).
+            const int EvtVariantSize = 16;
+            const int EvtVarTypeGuid = 15;
+            const int BufferSize = EvtVariantSize + 16;
+            byte* buffer = stackalloc byte[BufferSize];
+            int used;
+            if (!EvtGetPublisherMetadataProperty(publisherMetadata, PublisherMetadataPublisherGuid, 0, BufferSize, buffer, out used) ||
+                *(int*)(buffer + 12) != EvtVarTypeGuid)
+            {
+                return Guid.Empty;
+            }
+
+            return **(Guid**)buffer;
         }
 
         private static string MakeLegalIdentifier(string name)
@@ -1897,6 +1906,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         // EVT_EVENT_METADATA_PROPERTY_ID (winevt.h)
         private const int EventMetadataEventID = 0;
         private const int EventMetadataEventVersion = 1;
+
+        // EVT_PUBLISHER_METADATA_PROPERTY_ID (winevt.h)
+        private const int PublisherMetadataPublisherGuid = 0;
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetPublisherMetadataProperty(IntPtr publisherMetadata, int propertyId, int flags, int bufferSize, byte* buffer, out int bufferUsed);
 
         [DllImport("wevtapi.dll", SetLastError = true)]
         private static extern IntPtr EvtOpenEventMetadataEnum(IntPtr publisherMetadata, int flags);
