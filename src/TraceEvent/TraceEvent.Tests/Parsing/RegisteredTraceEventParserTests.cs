@@ -291,16 +291,11 @@ namespace TraceEventTests
         /// For Microsoft-Windows-CertificateServicesClient-CertEnroll it returns ERROR_EMPTY: its events are all
         /// version 90 (Event Log message ids with facility 0x25A), more than 11 versions above 0.
         /// </summary>
-        [WindowsFact]
+        [RegisteredProviderFact("Microsoft-Windows-CertificateServicesClient-CertEnroll")]
         public void GetManifestForRegisteredProvider_FindsEventsTheEnumerationOmits()
         {
             const string providerName = "Microsoft-Windows-CertificateServicesClient-CertEnroll";
             var providerGuid = TraceEventProviders.GetProviderGuidByName(providerName);
-            if (providerGuid == Guid.Empty)
-            {
-                _output.WriteLine($"{providerName} is not registered on this machine; nothing to test");
-                return;
-            }
 
             AssertManifestHasEveryVersionsEvents(providerName, providerGuid);
         }
@@ -312,16 +307,11 @@ namespace TraceEventTests
         /// 11 26200), so the enumeration never lists it; it is the only id missing from 0..N in every Windows 10 and 11
         /// release. The provider is absent on some editions (e.g. N), so it is optional.
         /// </summary>
-        [WindowsFact]
+        [RegisteredProviderFact("Microsoft-Windows-MSMPEG2VDEC")]
         public void GetManifestForRegisteredProvider_FindsEventsPastAVersionGap()
         {
             const string providerName = "Microsoft-Windows-MSMPEG2VDEC";
             var providerGuid = TraceEventProviders.GetProviderGuidByName(providerName);
-            if (providerGuid == Guid.Empty)
-            {
-                _output.WriteLine($"{providerName} is not registered on this machine; nothing to test");
-                return;
-            }
 
             AssertManifestHasEveryVersionsEvents(providerName, providerGuid);
         }
@@ -331,16 +321,11 @@ namespace TraceEventTests
         /// (Id and version) that TdhEnumerateManifestProviderEvents lists, so the Event Log API is not consulted.
         /// Microsoft-Windows-MSMPEG2VDEC's event 13 is past its gap, so it must be absent.
         /// </summary>
-        [WindowsFact]
+        [RegisteredProviderFact("Microsoft-Windows-MSMPEG2VDEC")]
         public void GetManifestForRegisteredProvider_OmitsNonContiguousVersionsByDefault()
         {
             const string providerName = "Microsoft-Windows-MSMPEG2VDEC";
             var providerGuid = TraceEventProviders.GetProviderGuidByName(providerName);
-            if (providerGuid == Guid.Empty)
-            {
-                _output.WriteLine($"{providerName} is not registered on this machine; nothing to test");
-                return;
-            }
 
             var expected = new SortedSet<string>();
             int size = 0;
