@@ -161,6 +161,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             SortedDictionary<int, List<string>> events = new SortedDictionary<int, List<string>>();
             // We keep tasks separated by task ID
             SortedDictionary<int, TaskInfo> tasks = new SortedDictionary<int, TaskInfo>();
+            // In a valid manifest, the opcodes declared for the whole provider rather than inside a task, by value: those of
+            // events without a task, and provider-level opcodes used by events with a task.
+            SortedDictionary<int, OpcodeInfo> providerOpcodes = new SortedDictionary<int, OpcodeInfo>();
+            // In a valid manifest, the template ids used so far, so that different layouts get different ids.
+            HashSet<string> templateNames = new HashSet<string>();
             // Templates: KEY is the rendered XML content of the template fields, VALUE is the template name
             Dictionary<string, string> templateIntern = new Dictionary<string, string>(8);
 
@@ -198,8 +203,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         continue;
                     }
 
-                    // A keyword without a name gets the name GetKeywordStr gives keywords the provider does not name.
-                    keywords[keywordItem.Value] = keywordItem.Name.Length != 0 ? MakeLegalIdentifier(keywordItem.Name) : "keyword_" + keywordItem.Value.ToString("x");
+                    // In a valid manifest, a keyword without a name gets the name GetKeywordStr gives keywords the
+                    // provider does not name.
+                    keywords[keywordItem.Value] = validManifest && keywordItem.Name.Length == 0
+                        ? "keyword_" + keywordItem.Value.ToString("x")
+                        : MakeLegalIdentifier(keywordItem.Name);
 
                     // TDH appends a space to the message.
                     string keywordMessage = keywordItem.Description.Trim();
@@ -358,6 +366,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             string opcodeName = "";
                             string opcodeMessage = null;
                             bool hasOpcodeName = false;
+                            // In a valid manifest, whether the opcode is declared for the whole provider rather than inside
+                            // the event's task.
+                            bool providerLevelOpcode = false;
                             if (eventInfo->EventDescriptor.Opcode != 0)
                             {
                                 // winmeta.xml defines opcodes 0-9 and 240-255, so only the provider's own opcodes (10-239)
@@ -368,6 +379,21 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 {
                                     opcodeFieldName = GetProviderFieldName(providerGuid, fieldNames, TraceEventNativeMethods.EVENT_FIELD_TYPE.EventOpcodeInformation,
                                         ((ulong)eventInfo->EventDescriptor.Opcode << 16) | eventInfo->EventDescriptor.Task, out opcodeMessage);
+
+                                    // For an event with a task, TDH also finds a provider-level opcode through the task, so it
+                                    // is provider-level if the lookup without the task finds the same name.
+                                    if (eventInfo->EventDescriptor.Task != 0 && opcodeFieldName != null)
+                                    {
+                                        string providerLevelMessage;
+                                        providerLevelOpcode = GetProviderFieldName(providerGuid, fieldNames, TraceEventNativeMethods.EVENT_FIELD_TYPE.EventOpcodeInformation,
+                                            (ulong)eventInfo->EventDescriptor.Opcode << 16, out providerLevelMessage) == opcodeFieldName;
+                                    }
+                                }
+
+                                // An event without a task uses provider-level opcodes.
+                                if (validManifest && eventInfo->EventDescriptor.Task == 0)
+                                {
+                                    providerLevelOpcode = true;
                                 }
 
                                 string opcodeText = eventInfo->OpcodeNameOffset != 0 ? new string((char*)(&eventInfoBuff[eventInfo->OpcodeNameOffset])) : null;
@@ -410,6 +436,18 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             // And event name 
                             string eventName;
                             bool versionInName = eventInfo->EventDescriptor.Version > 0;
+                            // An Event Log-era event is identified by its 32-bit message id, which the manifest compiler
+                            // packs into the descriptor: bits 0-15 are the Id, bits 16-23 the Version and bits 24-31 the
+                            // Opcode.  A valid manifest writes it as the event's value (see below).
+                            bool classicEvent = (eventInfo->EventDescriptor.Keyword & WINEVENT_KEYWORD_EVENTLOG_CLASSIC) != 0;
+                            uint messageId = ((uint)eventInfo->EventDescriptor.Opcode << 24) | ((uint)eventInfo->EventDescriptor.Version << 16) | eventInfo->EventDescriptor.Id;
+                            bool messageIdValue = validManifest && classicEvent;
+                            // The Version of an event written with its message id is part of the id (the facility's low
+                            // byte), not a version.
+                            if (messageIdValue)
+                            {
+                                versionInName = false;
+                            }
                             if (!validManifest || hasTaskName)
                             {
                                 eventName = taskName;
@@ -432,16 +470,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     eventName = eventName + eventInfo->EventDescriptor.Id.ToString();
                                 }
                             }
-                            else if ((eventInfo->EventDescriptor.Keyword & WINEVENT_KEYWORD_EVENTLOG_CLASSIC) != 0)
+                            else if (classicEvent)
                             {
-                                // An Event Log-era event without a task name is identified by its 32-bit message id,
-                                // which the manifest compiler packs into the descriptor: bits 0-15 are the Id,
-                                // bits 16-23 the Version and bits 24-31 the Opcode.
-                                uint messageId = ((uint)eventInfo->EventDescriptor.Opcode << 24) | ((uint)eventInfo->EventDescriptor.Version << 16) | eventInfo->EventDescriptor.Id;
+                                // An Event Log-era event without a task name is named by its message id.
                                 eventName = "Message_0x" + messageId.ToString("X8");
-
-                                // Its Version is part of the message id (the facility's low byte), not a version.
-                                versionInName = false;
                             }
                             else
                             {
@@ -452,6 +484,14 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     eventName += "_" + (hasOpcodeName ? opcodeName : "Opcode" + eventInfo->EventDescriptor.Opcode.ToString());
                                 }
                                 eventName = MakeLegalSymbol(eventName);
+                            }
+
+                            // In a valid manifest, a name another event already has (e.g. a task named Event_2 and an event
+                            // with id 2 and no task) gets the event id, whichever way the names were made.
+                            int otherEventForName;
+                            while (validManifest && eventNames.TryGetValue(eventName, out otherEventForName) && otherEventForName != eventInfo->EventDescriptor.Id)
+                            {
+                                eventName = eventName + "_" + eventInfo->EventDescriptor.Id.ToString();
                             }
 
                             eventNames[eventName] = eventInfo->EventDescriptor.Id;
@@ -471,7 +511,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                             // Compute opcode attribute and register non-reserved opcodes with task
                             string opcodeId = null;
-                            if (eventInfo->EventDescriptor.Opcode != 0)
+                            // An event written with its message id has its opcode in the id.
+                            if (eventInfo->EventDescriptor.Opcode != 0 && !messageIdValue)
                             {
                                 if (eventInfo->EventDescriptor.Opcode < 10)       // It is a reserved opcode.  
                                 {
@@ -492,22 +533,15 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 else
                                 {
                                     opcodeId = opcodeName;
-                                    if (taskInfo.Opcodes == null)
+                                    SortedDictionary<int, OpcodeInfo> opcodes = providerLevelOpcode ? providerOpcodes : taskInfo.Opcodes;
+                                    if (opcodes == null)
                                     {
-                                        taskInfo.Opcodes = new SortedDictionary<int, string>();
+                                        opcodes = taskInfo.Opcodes = new SortedDictionary<int, OpcodeInfo>();
                                     }
 
-                                    if (!taskInfo.Opcodes.ContainsKey(eventInfo->EventDescriptor.Opcode))
+                                    if (!opcodes.ContainsKey(eventInfo->EventDescriptor.Opcode))
                                     {
-                                        taskInfo.Opcodes[eventInfo->EventDescriptor.Opcode] = opcodeId;
-                                        if (opcodeMessage != null)
-                                        {
-                                            if (taskInfo.OpcodeMessages == null)
-                                            {
-                                                taskInfo.OpcodeMessages = new Dictionary<int, string>();
-                                            }
-                                            taskInfo.OpcodeMessages[eventInfo->EventDescriptor.Opcode] = opcodeMessage;
-                                        }
+                                        opcodes[eventInfo->EventDescriptor.Opcode] = new OpcodeInfo() { Name = opcodeId, Message = opcodeMessage };
                                     }
                                 }
                             }
@@ -521,6 +555,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             }
 
                             var keywordStr = GetKeywordStr(keywords, (ulong)eventInfo->EventDescriptor.Keyword);
+                            if (messageIdValue)
+                            {
+                                // The manifest compiler takes a 32-bit event value as a message id only with this keyword.
+                                keywordStr = keywordStr.Length != 0 ? keywordStr + " win:EventlogClassic" : "win:EventlogClassic";
+                            }
 
                             // Process properties and build template content using XmlWriter
                             string templateName = null;
@@ -646,6 +685,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                         templateName += "_V" + eventInfo->EventDescriptor.Version;
                                     }
 
+                                    // In a valid manifest, a different layout never reuses a template id.
+                                    while (validManifest && templateNames.Contains(templateName))
+                                    {
+                                        templateName = templateName + "_" + eventInfo->EventDescriptor.Id.ToString();
+                                    }
+                                    templateNames.Add(templateName);
+
                                     templateIntern[templateContent] = templateName;
                                 }
                             }
@@ -655,9 +701,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             using (var ew = XmlWriter.Create(eventSb, fragmentSettings))
                             {
                                 ew.WriteStartElement("event");
-                                ew.WriteAttributeString("value", eventInfo->EventDescriptor.Id.ToString());
+                                // An event written with its message id has its Id, Version and Opcode in the id, which keeps
+                                // apart events that differ only in those bytes (e.g. Kerberos's 0x0000000D and 0x8000000D).
+                                ew.WriteAttributeString("value", messageIdValue ? "0x" + messageId.ToString("X8") : eventInfo->EventDescriptor.Id.ToString());
                                 ew.WriteAttributeString("symbol", symbolName);
-                                ew.WriteAttributeString("version", eventInfo->EventDescriptor.Version.ToString());
+                                ew.WriteAttributeString("version", messageIdValue ? "0" : eventInfo->EventDescriptor.Version.ToString());
                                 // Task 0 means the event has no task, and a valid manifest cannot declare task 0.
                                 if (!validManifest || eventInfo->EventDescriptor.Task != 0)
                                 {
@@ -738,7 +786,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 // with a placeholder namespace.
                 if (validManifest)
                 {
-                    foreach (var prefix in GetNamePrefixes(keywords.Values, tasks))
+                    foreach (var prefix in GetNamePrefixes(keywords.Values, tasks, providerOpcodes))
                     {
                         writer.WriteAttributeString("xmlns", prefix, null, "urn:unknown-namespace:" + prefix);
                     }
@@ -812,8 +860,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         localizedStrings.Add(new KeyValuePair<string, string>(taskStringId, task.Message ?? task.Name));
                     }
                     
-                    WriteOpcodes(writer, task, emittedStringIds, localizedStrings);
-                    
+                    WriteOpcodes(writer, task.Opcodes, taskValue, task.Name, validManifest, emittedStringIds, localizedStrings);
+
                     writer.WriteEndElement(); // task
                 }
                 if (hasTasks)
@@ -826,10 +874,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     writer.WriteEndElement(); // tasks
                 }
 
-                TaskInfo noTask;
-                if (validManifest && tasks.TryGetValue(0, out noTask))
+                if (providerOpcodes.Count != 0)
                 {
-                    WriteOpcodes(writer, noTask, emittedStringIds, localizedStrings);
+                    WriteOpcodes(writer, providerOpcodes, 0, null, validManifest, emittedStringIds, localizedStrings);
                 }
 
                 // Maps
@@ -1037,7 +1084,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// Returns the namespace prefixes used by the provider's keyword, task and opcode names, other than the ones the
         /// manifest always declares.
         /// </summary>
-        private static SortedSet<string> GetNamePrefixes(IEnumerable<string> keywordNames, SortedDictionary<int, TaskInfo> tasks)
+        private static SortedSet<string> GetNamePrefixes(IEnumerable<string> keywordNames, SortedDictionary<int, TaskInfo> tasks,
+            SortedDictionary<int, OpcodeInfo> providerOpcodes)
         {
             var prefixes = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var keyword in keywordNames)
@@ -1051,9 +1099,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 {
                     foreach (var opcode in task.Opcodes.Values)
                     {
-                        AddNamePrefix(prefixes, opcode);
+                        AddNamePrefix(prefixes, opcode.Name);
                     }
                 }
+            }
+            foreach (var opcode in providerOpcodes.Values)
+            {
+                AddNamePrefix(prefixes, opcode.Name);
             }
 
             prefixes.Remove("win");
@@ -1106,33 +1158,32 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         }
 
         /// <summary>
-        /// Writes an opcodes element with the non-reserved opcodes used with 'task', if there are any.
+        /// Writes an opcodes element with 'opcodes', if there are any: those of task 'taskValue' named 'taskName', or those
+        /// declared for the whole provider when 'taskValue' is 0.
         /// </summary>
-        private static void WriteOpcodes(XmlWriter writer, TaskInfo task, HashSet<string> emittedStringIds, List<KeyValuePair<string, string>> localizedStrings)
+        private static void WriteOpcodes(XmlWriter writer, SortedDictionary<int, OpcodeInfo> opcodes, int taskValue, string taskName, bool validManifest,
+            HashSet<string> emittedStringIds, List<KeyValuePair<string, string>> localizedStrings)
         {
-            if (task.Opcodes == null)
+            if (opcodes == null)
             {
                 return;
             }
 
             writer.WriteStartElement("opcodes");
-            foreach (var keyValue in task.Opcodes)
+            foreach (var keyValue in opcodes)
             {
-                string opcodeStringId = $"opcode_{task.Name}{keyValue.Value}";
+                // In a valid manifest the string id is built from the numbers, so different opcodes never share one
+                // (task AB with opcode C, and task A with opcode BC, would otherwise both be opcode_ABC).
+                string opcodeStringId = validManifest ? $"opcode_{taskValue}_{keyValue.Key}" : $"opcode_{taskName}{keyValue.Value.Name}";
                 writer.WriteStartElement("opcode");
-                writer.WriteAttributeString("name", keyValue.Value);
+                writer.WriteAttributeString("name", keyValue.Value.Name);
                 writer.WriteAttributeString("message", $"$(string.{opcodeStringId})");
                 writer.WriteAttributeString("value", keyValue.Key.ToString());
                 writer.WriteEndElement();
 
                 if (emittedStringIds.Add(opcodeStringId))
                 {
-                    string opcodeMessage;
-                    if (task.OpcodeMessages == null || !task.OpcodeMessages.TryGetValue(keyValue.Key, out opcodeMessage))
-                    {
-                        opcodeMessage = keyValue.Value;
-                    }
-                    localizedStrings.Add(new KeyValuePair<string, string>(opcodeStringId, opcodeMessage));
+                    localizedStrings.Add(new KeyValuePair<string, string>(opcodeStringId, keyValue.Value.Message ?? keyValue.Value.Name));
                 }
             }
             writer.WriteEndElement(); // opcodes
@@ -1185,8 +1236,16 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         {
             public string Name;
             public string Message;                          // The task's display text, or null to use its name.
-            public SortedDictionary<int, string> Opcodes;
-            public Dictionary<int, string> OpcodeMessages;  // Display text of opcodes in Opcodes; a missing one uses its name.
+            public SortedDictionary<int, OpcodeInfo> Opcodes;
+        }
+
+        /// <summary>
+        /// An opcode declared in the manifest generated by GetManifestForRegisteredProvider
+        /// </summary>
+        private class OpcodeInfo
+        {
+            public string Name;
+            public string Message;                          // The opcode's display text, or null to use its name.
         }
 
         private static string Capitalize(string str)

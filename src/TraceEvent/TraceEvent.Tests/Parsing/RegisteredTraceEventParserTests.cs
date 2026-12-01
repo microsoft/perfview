@@ -250,11 +250,22 @@ namespace TraceEventTests
 
             XmlNodeList events = valid.SelectNodes("//e:events/e:event", nsmgr);
             Assert.True(events.Count > 0);
+            var identities = new HashSet<string>();
             foreach (XmlElement eventNode in events)
             {
                 string symbol = eventNode.GetAttribute("symbol");
-                Assert.False(eventNode.HasAttribute("task"), $"Event {eventNode.GetAttribute("value")} has task '{eventNode.GetAttribute("task")}'");
-                Assert.True(symbol.StartsWith("Event_") || symbol.StartsWith("Message_0x"), $"Event {eventNode.GetAttribute("value")} is named '{symbol}'");
+                string value = eventNode.GetAttribute("value");
+                Assert.False(eventNode.HasAttribute("task"), $"Event {value} has task '{eventNode.GetAttribute("task")}'");
+                Assert.True(symbol.StartsWith("Event_") || symbol.StartsWith("Message_0x"), $"Event {value} is named '{symbol}'");
+
+                // Event Log-era events are written with their message ids, which keeps apart Kerberos's 0x0000000D and
+                // 0x8000000D (both Id 13, Version 0).
+                if (symbol.StartsWith("Message_0x"))
+                {
+                    Assert.Equal("0x" + symbol.Substring("Message_0x".Length), value);
+                    Assert.Contains("win:EventlogClassic", eventNode.GetAttribute("keywords").Split(' '));
+                }
+                Assert.True(identities.Add(value + "/" + eventNode.GetAttribute("version")), $"Events share value {value} and version {eventNode.GetAttribute("version")}");
             }
         }
 
