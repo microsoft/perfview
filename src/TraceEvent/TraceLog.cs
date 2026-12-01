@@ -7152,6 +7152,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     ? ulong.MaxValue : data.ImageBase + imageSize - 1;
                 process.Log.universalConverter?.OnNativeModuleLoad(process.Log, process, data.ImageBase, end, data.TimeStampQPC);
             }
+            else if (!isLoad && data.ImageSize != 0)
+            {
+                ulong imageSize = (uint)data.ImageSize;
+                ulong end = imageSize - 1 > ulong.MaxValue - data.ImageBase
+                    ? ulong.MaxValue : data.ImageBase + imageSize - 1;
+                process.Log.universalConverter?.OnNativeModuleUnload(process.Log, process, data.ImageBase, end);
+            }
             TraceLoadedModule module = FindModuleAndIndexContainingAddress(data.ImageBase, data.TimeStampQPC, out index, true);
             if (module == null)
             {
@@ -7207,6 +7214,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 if (data.Opcode == TraceEventOpcode.DataCollectionStart)
                 {
                     module.loadTimeQPC = process.Log.sessionStartTimeQPC;
+                    if (data.ImageSize != 0)
+                    {
+                        ulong imageSize = (uint)data.ImageSize;
+                        ulong end = imageSize - 1 > ulong.MaxValue - data.ImageBase
+                            ? ulong.MaxValue : data.ImageBase + imageSize - 1;
+                        process.Log.universalConverter?.OnNativeModuleRundown(process.Log, process, data.ImageBase, end, moduleFile);
+                    }
                 }
             }
             else
@@ -7367,7 +7381,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             TraceModuleFile moduleFile = forceNew
                 ? process.Log.ModuleFiles.GetOrCreateUniversalModuleFile(fileName, startAddress, metadataId)
                 : process.Log.ModuleFiles.GetOrCreateModuleFile(fileName, startAddress);
-            long newImageSize = (long)(endAddress - startAddress);
+            ulong extent = endAddress - startAddress;
+            long newImageSize = forceNew ? (extent >= long.MaxValue ? long.MaxValue : (long)extent + 1) : (long)extent;
             
             // New mappings will have an imageSize of 0 and will get set.
             // Existing mappings that have the same StartAddress but increase in length will get updated here.
@@ -7545,9 +7560,28 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         internal TraceLoadedModule GetLegacyModuleContainingAddress(Address address, long timeQPC) =>
             FindModuleAndIndexContainingAddress(address, timeQPC, out _, true);
 
-        internal TraceLoadedModule GetLiveModuleContainingAddress(Address address, bool includeUniversal = true)
+        internal bool HasEverLoadedLegacyModuleContainingAddress(Address address)
         {
-            if (includeUniversal && universalMappings != null && process.endTimeQPC == long.MaxValue)
+            modules.BinarySearch((ulong)address, out int index, compareByKey);
+            while (index >= 0)
+            {
+                TraceLoadedModule module = modules[index--];
+                if (!(module is TraceManagedModule) && !IsUniversalModule(module) &&
+                    module.key == module.ImageBase)
+                {
+                    ulong imageSize = (uint)module.ModuleFile.ImageSize;
+                    if (module.ImageBase <= address && address - module.ImageBase < imageSize)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        internal TraceLoadedModule GetLiveModuleContainingAddress(Address address)
+        {
+            if (universalMappings != null && process.endTimeQPC == long.MaxValue)
             {
                 for (int i = universalMappings.Count - 1; i >= 0; --i)
                 {
@@ -10253,7 +10287,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 methodOrProcessOrIlMapIndex = -2 - ((int)processIndex);      // Encode process index to make it unambiguous with a method index.
                 InclusiveCount = 0;
                 optimizationTier = Parsers.Clr.OptimizationTier.Unknown;
-                skipLiveUniversalLookup = false;
+                skipLiveImageLookup = false;
                 Debug.Assert(GetProcessIndex(null) == processIndex);
             }
 
@@ -10325,7 +10359,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 TraceProcess process = codeAddresses.log.Processes[GetProcessIndex(codeAddresses)];
-                TraceLoadedModule loadedModule = process.LoadedModules.GetLiveModuleContainingAddress(Address, !skipLiveUniversalLookup);
+                TraceLoadedModule loadedModule = skipLiveImageLookup ? null : process.LoadedModules.GetLiveModuleContainingAddress(Address);
                 if (loadedModule != null)
                 {
                     SetModuleFileIndex(loadedModule.ModuleFile);
@@ -10422,7 +10456,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             internal ModuleFileIndex moduleFileIndex;
 
             internal OptimizationTier optimizationTier;
-            internal bool skipLiveUniversalLookup;
+            internal bool skipLiveImageLookup;
         }
 
         private ILMapIndex UnloadILMapForMethod(MethodIndex methodIndex, MethodLoadUnloadVerboseTraceData data)
@@ -11429,13 +11463,14 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         public Address ImageBase { get { return imageBase; } }
         /// <summary>
-        /// Returns the size of the DLL when loaded in memory
+        /// Returns the size of the DLL when loaded in memory. Universal mapping sizes larger than
+        /// <see cref="long.MaxValue"/> are capped at that value.
         /// </summary>
         public long ImageSize { get { return imageSize; } }
         /// <summary>
-        /// Returns the address just past the memory the module uses.
+        /// Returns the address just past the memory the module uses, wrapping on address overflow.
         /// </summary>
-        public Address ImageEnd { get { return (Address)((ulong)imageBase + (uint)imageSize); } }
+        public Address ImageEnd { get { return (Address)((ulong)imageBase + (isUniversal ? (ulong)imageSize : (uint)imageSize)); } }
 
         /// <summary>
         /// The name of the symbol file (PDB file) associated with the DLL

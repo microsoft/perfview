@@ -341,15 +341,51 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
             {
                 return;
             }
+            RemoveRundownCandidates(traceLog, state, start, end);
             CompleteExitBefore(traceLog, process, state, timeStampQPC);
             foreach (MappingGeneration generation in state.Generations)
             {
                 if (start <= generation.EndAddress && generation.StartAddress <= end)
                 {
-                    SeparateCodeAddressesForMappingChange(traceLog, process, state, start, end, timeStampQPC);
+                    SeparateCodeAddressesForMappingChange(traceLog, process, state, start, end, timeStampQPC, allowNativeRundown: false);
                     break;
                 }
             }
+        }
+
+        internal void OnNativeModuleUnload(TraceLog traceLog, TraceProcess process, ulong start, ulong end)
+        {
+            if (_mappingStates.TryGetValue(process, out ProcessMappingState state))
+            {
+                RemoveRundownCandidates(traceLog, state, start, end);
+            }
+        }
+
+        internal void OnNativeModuleRundown(TraceLog traceLog, TraceProcess process, ulong start, ulong end, TraceModuleFile module)
+        {
+            if (traceLog.IsRealTime || !_mappingStates.TryGetValue(process, out ProcessMappingState state))
+            {
+                return;
+            }
+            for (int i = state.NativeRundownCandidates.Count - 1; i >= 0; --i)
+            {
+                CodeAddressIndex index = state.NativeRundownCandidates[i];
+                ulong address = traceLog.CodeAddresses.Address(index);
+                if (start <= address && address <= end)
+                {
+                    traceLog.CodeAddresses.codeAddresses.UnderlyingArray[(int)index].SetModuleFileIndex(module);
+                    state.NativeRundownCandidates.RemoveAt(i);
+                }
+            }
+        }
+
+        private static void RemoveRundownCandidates(TraceLog traceLog, ProcessMappingState state, ulong start, ulong end)
+        {
+            state.NativeRundownCandidates.RemoveAll(index =>
+            {
+                ulong address = traceLog.CodeAddresses.Address(index);
+                return start <= address && address <= end;
+            });
         }
 
         internal void OnIncompleteStackFragment(TraceLog traceLog, TraceLog.IncompleteStack stack, bool userFragment = false)
@@ -459,7 +495,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
         /// allowing overlays and partial unloads to change ownership independently at each address.
         /// </summary>
         private static void SeparateCodeAddressesForMappingChange(TraceLog traceLog, TraceProcess process, ProcessMappingState state,
-            ulong startAddress, ulong endAddress, long mappingTimeStampQPC, bool moveSameTimeSamples = true)
+            ulong startAddress, ulong endAddress, long mappingTimeStampQPC, bool moveSameTimeSamples = true, bool allowNativeRundown = true)
         {
             var taken = new List<CodeAddressIndex>();
             traceLog.CodeAddresses.TakeUnresolvedCodeAddressesInRange(process, startAddress, endAddress, taken);
@@ -473,7 +509,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                 if (traceLog.IsRealTime)
                 {
                     // This index belongs to the old timeline, including an unmapped gap.
-                    traceLog.CodeAddresses.codeAddresses.UnderlyingArray[(int)codeAddressIndex].skipLiveUniversalLookup = true;
+                    traceLog.CodeAddresses.codeAddresses.UnderlyingArray[(int)codeAddressIndex].skipLiveImageLookup = true;
                 }
                 MappingGeneration owner = state.FindNewestGenerationContaining(traceLog.CodeAddresses.Address(codeAddressIndex));
                 if (owner != null)
@@ -494,6 +530,12 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
                     if (native != null)
                     {
                         traceLog.CodeAddresses.codeAddresses.UnderlyingArray[(int)codeAddressIndex].SetModuleFileIndex(native.ModuleFile);
+                    }
+                    else if (!traceLog.IsRealTime && allowNativeRundown &&
+                        !process.LoadedModules.HasEverLoadedLegacyModuleContainingAddress(traceLog.CodeAddresses.Address(codeAddressIndex)))
+                    {
+                        // Only session-start rundown can resolve this gap; intervening native transitions invalidate it.
+                        state.NativeRundownCandidates.Add(codeAddressIndex);
                     }
                 }
             }
@@ -712,6 +754,7 @@ namespace Microsoft.Diagnostics.Tracing.SourceConverters
 
             public readonly List<MappingGeneration> Generations = new List<MappingGeneration>();     // In event order.
             public readonly Dictionary<ulong, MappingGeneration> GenerationsById = new Dictionary<ulong, MappingGeneration>();
+            public readonly List<CodeAddressIndex> NativeRundownCandidates = new List<CodeAddressIndex>();
             public long PendingExitQPC = long.MaxValue;
             public long RecentStacksQPC = long.MinValue;
             public readonly List<RecentStack> RecentStacks = new List<RecentStack>();    // Stacks of events at RecentStacksQPC.
