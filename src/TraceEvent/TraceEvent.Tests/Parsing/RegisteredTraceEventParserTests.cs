@@ -168,6 +168,30 @@ namespace TraceEventTests
         }
 
         /// <summary>
+        /// Test that a map is written however the map lookups are ordered. DotNETRuntime's GCSuspendEEReasonMap was
+        /// dropped because an earlier, smaller map left too small a buffer size for it.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_WritesMapsLargerThanEarlierOnes()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-DotNETRuntime");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            Assert.NotNull(xmlDoc.SelectSingleNode("//e:valueMap[@name='GCSuspendEEReasonMap']", nsmgr));
+
+            // GCSuspendEEBegin (event 9) has a Reason field that uses the map.
+            var eventNode = (XmlElement)xmlDoc.SelectSingleNode("//e:event[@value='9']", nsmgr);
+            Assert.NotNull(eventNode);
+            var reason = (XmlElement)xmlDoc.SelectSingleNode($"//e:template[@tid='{eventNode.GetAttribute("template")}']/e:data[@name='Reason']", nsmgr);
+            Assert.NotNull(reason);
+            Assert.Equal("GCSuspendEEReasonMap", reason.GetAttribute("map"));
+        }
+
+        /// <summary>
         /// Test that events sharing an Id and Version keep their own fields. Kerberos event 13 is two Event Log
         /// message ids, 0x0000000D and 0x8000000D, that differ only in the severity bits.
         /// </summary>
