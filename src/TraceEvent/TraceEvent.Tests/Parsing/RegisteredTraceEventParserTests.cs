@@ -1,5 +1,6 @@
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Parsers;
+using Microsoft.Diagnostics.Tracing.Session;
 using FastSerialization;
 using System;
 using System.Collections.Generic;
@@ -165,6 +166,159 @@ namespace TraceEventTests
             var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
             nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
             Assert.NotEmpty(xmlDoc.SelectNodes("//e:string", nsmgr).Cast<XmlNode>());
+        }
+
+        /// <summary>
+        /// Test that events use winmeta.xml's names for its opcodes (0-9 and 240-255) and that the provider declares only
+        /// opcodes 10-239.  Microsoft-Windows-Spell-Checking uses win:Receive (240), and Microsoft-Windows-Kernel-EventTracing
+        /// has an opcode named like win:Start, which used to be renamed to win:Start_8_1.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_UsesWinmetaOpcodeNames()
+        {
+            var winmetaOpcodes = new HashSet<string>(ReadWinmeta("opcode").Values);
+
+            // Each provider, with the winmeta opcode it is here for.
+            var providers = new[]
+            {
+                new KeyValuePair<string, string>("Microsoft-Windows-Spell-Checking", "win:Receive"),
+                new KeyValuePair<string, string>("Microsoft-Windows-Kernel-EventTracing", "win:Start"),
+            };
+            foreach (var provider in providers)
+            {
+                string providerName = provider.Key;
+                string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerName);
+
+                var xmlDoc = new XmlDocument();
+                xmlDoc.LoadXml(manifest);
+                var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+                nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+                foreach (XmlElement opcode in xmlDoc.SelectNodes("//e:opcodes/e:opcode", nsmgr))
+                {
+                    int value = int.Parse(opcode.GetAttribute("value"));
+                    Assert.True(10 <= value && value <= 239, $"{providerName} declares opcode '{opcode.GetAttribute("name")}' with value {value}");
+                }
+
+                var usedOpcodes = new HashSet<string>();
+                foreach (XmlElement eventNode in xmlDoc.SelectNodes("//e:events/e:event[starts-with(@opcode, 'win:')]", nsmgr))
+                {
+                    string opcode = eventNode.GetAttribute("opcode");
+                    usedOpcodes.Add(opcode);
+                    Assert.True(winmetaOpcodes.Contains(opcode), $"{providerName} event {eventNode.GetAttribute("value")} uses opcode '{opcode}', which winmeta.xml does not define");
+                }
+
+                Assert.Contains(provider.Value, usedOpcodes);
+            }
+        }
+
+        /// <summary>
+        /// Test that no localized string is empty, which mc.exe rejects, and that every map entry's message reference
+        /// resolves to its text.  Microsoft-Windows-TCPIP's TCPIP_Protocol_ValueMap has an entry whose text is only spaces.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_KeepsWhitespaceMapText()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-TCPIP");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var strings = new Dictionary<string, string>();
+            foreach (XmlElement stringNode in xmlDoc.SelectNodes("//e:stringTable/e:string", nsmgr))
+            {
+                Assert.False(stringNode.GetAttribute("value").Length == 0, $"String '{stringNode.GetAttribute("id")}' is empty");
+                strings[stringNode.GetAttribute("id")] = stringNode.GetAttribute("value");
+            }
+
+            int whitespaceTexts = 0;
+            foreach (XmlElement mapNode in xmlDoc.SelectNodes("//e:maps/*/e:map", nsmgr))
+            {
+                Match reference = Regex.Match(mapNode.GetAttribute("message"), @"^\$\(string\.(.*)\)$");
+                Assert.True(reference.Success && strings.ContainsKey(reference.Groups[1].Value),
+                    $"Map entry {mapNode.GetAttribute("value")} has an unresolved message '{mapNode.GetAttribute("message")}'");
+                if (strings[reference.Groups[1].Value].Trim().Length == 0)
+                {
+                    whitespaceTexts++;
+                }
+            }
+
+            Assert.True(whitespaceTexts > 0, "Expected a map entry whose text is only whitespace");
+        }
+
+        /// <summary>
+        /// Test that WinmetaNames holds exactly the opcodes and levels that winmeta.xml defines.
+        /// </summary>
+        [Fact]
+        public void WinmetaNames_MatchesWinmetaXml()
+        {
+            Assert.Equal(ReadWinmeta("opcode").OrderBy(o => o.Key), WinmetaNames.Opcodes.OrderBy(o => o.Key));
+            Assert.Equal(ReadWinmeta("level").OrderBy(l => l.Key), WinmetaNames.Levels.OrderBy(l => l.Key));
+        }
+
+        [Fact]
+        public void GetMapStringId_KeepsWhitespaceOutOfTheId()
+        {
+            var localizations = new List<KeyValuePair<string, string>>();
+
+            // Text that is only whitespace, including a line feed, gets an id from the entry's value.
+            string whitespaceId = RegisteredTraceEventParser.GetMapStringId("Protocol", 4, " \n ", localizations);
+            Assert.Equal("map_Protocol_0x4", whitespaceId);
+            localizations.Add(new KeyValuePair<string, string>(whitespaceId, " \n "));
+
+            // Other text keeps its id, unless that id already holds different text.
+            Assert.Equal("map_ProtocolTCP", RegisteredTraceEventParser.GetMapStringId("Protocol", 6, "TCP", localizations));
+            Assert.Equal("map_Protocol_0x4_2", RegisteredTraceEventParser.GetMapStringId("Protocol", 7, "_0x4", localizations));
+            Assert.Equal("map_Protocol_0x4", RegisteredTraceEventParser.GetMapStringId("Protocol", 4, " \n ", localizations));
+        }
+
+        /// <summary>
+        /// Test that event levels use winmeta.xml's names and that a provider's own levels are declared.
+        /// Microsoft-Windows-TCPIP defines TcpSummary (16) and TcpIpPerPacket (17); Microsoft-JScript has events at
+        /// level 0, which winmeta.xml calls win:LogAlways.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_DeclaresEventLevels()
+        {
+            Dictionary<string, string> tcpipLevels = AssertEventLevelsAreDeclared("Microsoft-Windows-TCPIP", "TcpSummary");
+            Assert.Equal("16", tcpipLevels["TcpSummary"]);
+            Assert.Equal("17", tcpipLevels["TcpIpPerPacket"]);
+
+            AssertEventLevelsAreDeclared("Microsoft-JScript", "win:LogAlways");
+        }
+
+        /// <summary>
+        /// Test that namespace prefixes in a provider's names are kept and declared.  Microsoft-Windows-TCPIP's
+        /// keywords use the ut prefix (e.g. ut:TcpipEndpoint), which its own manifest declares but TDH does not report.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_DeclaresNamePrefixes()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-TCPIP");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var prefixedNames = new List<XmlElement>();
+            foreach (XmlElement element in xmlDoc.SelectNodes("//e:keywords/e:keyword", nsmgr))
+            {
+                if (element.GetAttribute("name").IndexOf(':') > 0)
+                {
+                    prefixedNames.Add(element);
+                }
+            }
+
+            Assert.Contains(prefixedNames, element => element.GetAttribute("name").StartsWith("ut:"));
+            foreach (XmlElement element in prefixedNames)
+            {
+                string name = element.GetAttribute("name");
+                string prefix = name.Substring(0, name.IndexOf(':'));
+                Assert.False(string.IsNullOrEmpty(element.GetNamespaceOfPrefix(prefix)), $"Prefix of keyword '{name}' is not declared");
+            }
         }
 
         /// <summary>
@@ -425,6 +579,109 @@ namespace TraceEventTests
 
                 Assert.Null(template);
             }
+        }
+
+        /// <summary>
+        /// Returns the elements of one kind ("opcode" or "level") that winmeta.xml defines, value to name.  The test
+        /// project copies src\related\EventRegister\winmeta.xml to inputs\winmeta.xml.
+        /// </summary>
+        private static Dictionary<int, string> ReadWinmeta(string kind)
+        {
+            var winmeta = new XmlDocument();
+            winmeta.Load(@".\inputs\winmeta.xml");
+
+            var elements = new Dictionary<int, string>();
+            foreach (XmlElement element in winmeta.SelectNodes($"//*[local-name()='{kind}']"))
+            {
+                elements.Add(int.Parse(element.GetAttribute("value")), element.GetAttribute("name"));
+            }
+
+            Assert.NotEmpty(elements);
+            return elements;
+        }
+
+        /// <summary>
+        /// Asserts that every event level in the provider's manifest is a winmeta.xml name or declared in its levels, and
+        /// that some event uses 'expectedLevel'.  Returns the declared levels, name to value.
+        /// </summary>
+        private Dictionary<string, string> AssertEventLevelsAreDeclared(string providerName, string expectedLevel)
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerName);
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var declaredLevels = new Dictionary<string, string>();
+            foreach (XmlElement level in xmlDoc.SelectNodes("//e:levels/e:level", nsmgr))
+            {
+                _output.WriteLine($"{providerName}: <level name=\"{level.GetAttribute("name")}\" value=\"{level.GetAttribute("value")}\" />");
+                declaredLevels[level.GetAttribute("name")] = level.GetAttribute("value");
+            }
+
+            // The level name each event should have, from the level TDH reports for it.  Events can share an Id and
+            // Version, so each key holds the names of all of them.
+            Dictionary<int, string> winmetaLevels = ReadWinmeta("level");
+            var expectedEventLevels = new Dictionary<string, HashSet<string>>();
+            foreach (var descriptor in GetManifestEventDescriptors(TraceEventProviders.GetProviderGuidByName(providerName)))
+            {
+                string expectedName;
+                if (!winmetaLevels.TryGetValue(descriptor.Level, out expectedName))
+                {
+                    expectedName = declaredLevels.First(level => level.Value == descriptor.Level.ToString()).Key;
+                }
+
+                string key = descriptor.Id + "/" + descriptor.Version;
+                HashSet<string> names;
+                if (!expectedEventLevels.TryGetValue(key, out names))
+                {
+                    expectedEventLevels[key] = names = new HashSet<string>();
+                }
+                names.Add(expectedName);
+            }
+
+            var eventLevels = new HashSet<string>();
+            foreach (XmlElement eventNode in xmlDoc.SelectNodes("//e:events/e:event", nsmgr))
+            {
+                string level = eventNode.GetAttribute("level");
+                eventLevels.Add(level);
+                string key = eventNode.GetAttribute("value") + "/" + eventNode.GetAttribute("version");
+                Assert.True(expectedEventLevels[key].Contains(level),
+                    $"{providerName} event {key} has level '{level}', expected one of '{string.Join("', '", expectedEventLevels[key])}'");
+            }
+
+            Assert.Contains(expectedLevel, eventLevels);
+            return declaredLevels;
+        }
+
+        /// <summary>
+        /// Returns the descriptors of the events in a registered provider's manifest.
+        /// </summary>
+        private static unsafe RegisteredTraceEventParser.EVENT_DESCRIPTOR[] GetManifestEventDescriptors(Guid providerGuid)
+        {
+            var buffer = new byte[84000];
+            int status;
+            for (; ; )
+            {
+                int size = buffer.Length;
+                status = RegisteredTraceEventParser.TdhEnumerateManifestProviderEvents(providerGuid, buffer, ref size);
+                if (status != 122)  // ERROR_INSUFFICIENT_BUFFER
+                {
+                    break;
+                }
+
+                buffer = new byte[size];
+            }
+            Assert.Equal(0, status);
+
+            // PROVIDER_EVENT_INFO: NumberOfEvents, Reserved, then the descriptors.
+            var descriptors = new RegisteredTraceEventParser.EVENT_DESCRIPTOR[BitConverter.ToInt32(buffer, 0)];
+            fixed (RegisteredTraceEventParser.EVENT_DESCRIPTOR* pDescriptors = descriptors)
+            {
+                Marshal.Copy(buffer, 8, (IntPtr)pDescriptors, descriptors.Length * sizeof(RegisteredTraceEventParser.EVENT_DESCRIPTOR));
+            }
+            return descriptors;
         }
 
         private static unsafe byte[] CreateRecursiveStructDagEventInfoBuffer()

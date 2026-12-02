@@ -8,6 +8,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\TraceEvent\WinmetaNames.cs" Link="WinmetaNames.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <EmbeddedResource Include="UsersGuide.htm">
       <Type>Non-Resx</Type>
       <WithCulture>false</WithCulture>

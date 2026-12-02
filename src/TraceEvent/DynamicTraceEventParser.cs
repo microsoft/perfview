@@ -2548,20 +2548,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             Init();
             try
             {
-                Dictionary<string, int> opcodes = new Dictionary<string, int>(11)
+                Dictionary<string, int> opcodes = new Dictionary<string, int>();
+                foreach (var winmetaOpcode in WinmetaNames.Opcodes)
                 {
-                    {"win:Info", 0},
-                    {"win:Start", 1},
-                    {"win:Stop", 2},
-                    {"win:DC_Start", 3},
-                    {"win:DC_Stop", 4},
-                    {"win:Extension", 5},
-                    {"win:Reply", 6},
-                    {"win:Resume", 7},
-                    {"win:Suspend", 8},
-                    {"win:Send", 9},
-                    {"win:Receive", 240}
-                };
+                    opcodes.Add(winmetaOpcode.Value, winmetaOpcode.Key);
+                }
                 Dictionary<string, TaskInfo> tasks = new Dictionary<string, TaskInfo>();
                 Dictionary<string, TemplateInfo> templates = new Dictionary<string, TemplateInfo>();
                 Dictionary<string, IDictionary<long, string>> maps = null;

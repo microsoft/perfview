@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
 using System.Xml;
+using Microsoft.Diagnostics.Tracing.Parsers;
 
 namespace ETWManifest
 {
@@ -476,17 +477,12 @@ namespace ETWManifest
             m_opcodeNames = new Dictionary<int, string>();
             m_opcodeValues = new Dictionary<string, int>();
 
-            AddOpcode(GlobalScope, 0, "", "win:Info");
-            AddOpcode(GlobalScope, 1, "Start", "win:Start");
-            AddOpcode(GlobalScope, 2, "Stop", "win:Stop");
-            AddOpcode(GlobalScope, 3, "DC_Start", "win:DC_Start");
-            AddOpcode(GlobalScope, 4, "DC_Stop", "win:DC_Stop");
-            AddOpcode(GlobalScope, 5, "Extension", "win:Extension");
-            AddOpcode(GlobalScope, 6, "Reply", "win:Reply");
-            AddOpcode(GlobalScope, 7, "Resume", "win:Resume");
-            AddOpcode(GlobalScope, 8, "Suspend", "win:Suspend");
-            AddOpcode(GlobalScope, 9, "Send", "win:Send");
-            AddOpcode(GlobalScope, 240, "Receive", "win:Receive");
+            // An opcode's name is winmeta.xml's without its win: prefix; win:Info's is empty.
+            foreach (var winmetaOpcode in WinmetaNames.Opcodes)
+            {
+                string name = winmetaOpcode.Key == 0 ? "" : winmetaOpcode.Value.Substring("win:".Length);
+                AddOpcode(GlobalScope, winmetaOpcode.Key, name, winmetaOpcode.Value);
+            }
         }
 
         private void ReadMap(XmlReader reader, bool isBitMap)
@@ -681,29 +677,28 @@ namespace ETWManifest
 
         private byte ParseLevel(string levelStr)
         {
-            switch (levelStr)
+            // What GetManifestForRegisteredProvider wrote for level 0 before it used winmeta.xml's name.
+            if (levelStr == "win:Always")
             {
-                case "win:Always":
-                    return 0;
-                case "win:Critical":
-                    return 1;
-                case "win:Error":
-                    return 2;
-                case "win:Warning":
-                    return 3;
-                case "win:Informational":
-                    return 4;
-                case "win:Verbose":
-                    return 5;
-                default:
-                    int ret;
-                    if (int.TryParse(levelStr, out ret) && (byte)ret == ret)
-                    {
-                        return (byte)ret;
-                    }
-
-                    return 4;   // Informational
+                return 0;
             }
+
+            foreach (var winmetaLevel in WinmetaNames.Levels)
+            {
+                if (winmetaLevel.Value == levelStr)
+                {
+                    return (byte)winmetaLevel.Key;
+                }
+            }
+
+            int ret;
+            if (int.TryParse(levelStr, out ret) && (byte)ret == ret)
+            {
+                return (byte)ret;
+            }
+
+            // A level the provider declares in <levels> is not looked up.
+            return 4;   // Informational
         }
         internal Event(XmlReader reader, Provider provider, int lineNum)
         {
