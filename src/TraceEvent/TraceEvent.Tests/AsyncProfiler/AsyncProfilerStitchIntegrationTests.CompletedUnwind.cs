@@ -65,7 +65,7 @@ namespace TraceEventTests
                 Assert.Equal(unwind.Segment.CodeAddressAt(3), unwind.CodeAddress);
                 Assert.False(unwind.IsStateMachineBoxCarrier);
                 AsyncProfilerStitchedFrame[] markers = context.Frames.Where(frame =>
-                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames).ToArray();
+                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames).ToArray();
                 Assert.Equal(preservePrefix ? 1 : 0, markers.Length);
                 if (preservePrefix)
                 {
@@ -302,7 +302,7 @@ namespace TraceEventTests
                     frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget ||
                     frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncCaller);
                 Assert.Single(context.Frames.Where(frame => frame.Origin == AsyncProfilerStitchedFrameOrigin.IncompletePhysicalRoot));
-                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, context.Frames[2].Presentation);
+                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, context.Frames[2].Presentation);
                 Assert.Equal(1, context.Diagnostics.BoundariesNotFound);
             };
             scenario.AssertStitchedStackSource = source =>

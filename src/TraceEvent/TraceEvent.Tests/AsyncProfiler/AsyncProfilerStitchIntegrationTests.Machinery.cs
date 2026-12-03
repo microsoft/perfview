@@ -20,6 +20,77 @@ namespace TraceEventTests
     {
         [Theory]
         [InlineData(false, false, false)]
+        [InlineData(true, false, false)]
+        // The reentrant handoff pass removes the bridge but must leave the adapter for infrastructure cleanup.
+        [InlineData(false, true, false)]
+        // An unclassified frame stops the reentrant pass, so infrastructure cleanup groups the bridge after visiting
+        // the adapter. Only the post-grouping retry can then fold the adapter into the bridge's marker.
+        [InlineData(false, true, true)]
+        public void ValueTaskSourceAsTaskAdapter_IsGroupedOnlyBetweenActiveV1Frames(
+            bool interrupted, bool hasAdjacentInfrastructure, bool hasLeadingUnclassifiedFrame)
+        {
+            Frame work = Frame.App("Scenario.SampledWork");
+            Frame innerCurrent = Frame.App("Scenario+<InnerAsync>d__10.MoveNext");
+            Frame innerParent = Frame.App("Scenario+<InnerParentAsync>d__11.MoveNext");
+            Frame outerCurrent = Frame.App("Scenario+<OuterAsync>d__20.MoveNext");
+            Frame outerParent = Frame.App("Scenario+<OuterParentAsync>d__21.MoveNext");
+            Frame adapter = Frame.CoreLib(
+                "System.Threading.Tasks.ValueTask`1+ValueTaskSourceAsTask+<>c[System.Boolean].<.cctor>b__4_0(class System.Object)",
+                "ValueTaskSourceAsTask.Callback");
+            Frame continuationBridge = Frame.CoreLib(
+                "System.Threading.Tasks.AwaitTaskContinuation.RunOrScheduleAction(class System.Runtime.CompilerServices.IAsyncStateMachineBox,bool)",
+                "AwaitTaskContinuation.RunOrScheduleAction");
+            Frame interruption = Frame.App("Scenario.UnrelatedSynchronousFrame");
+            Frame[] root = { Frame.ThreadPoolDispatch, Frame.WorkerThreadStart };
+            Frame[] betweenFrames = interrupted
+                ? new[] { adapter, interruption }
+                : hasAdjacentInfrastructure ? new[] { continuationBridge, adapter } : new[] { adapter };
+            Frame[] expectedAdapterSpan = interrupted
+                ? new[] { adapter, interruption }
+                : hasAdjacentInfrastructure ? new[] { continuationBridge.DispatcherFrames() } : new[] { adapter.DispatcherFrames() };
+            if (hasLeadingUnclassifiedFrame)
+            {
+                betweenFrames = new[] { interruption }.Concat(betweenFrames).ToArray();
+                expectedAdapterSpan = new[] { interruption }.Concat(expectedAdapterSpan).ToArray();
+            }
+            Frame[] innerLogical = { innerCurrent.Logical("Scenario.InnerAsync", -1),
+                innerParent.Logical("Scenario.InnerParentAsync", 1) };
+            Frame[] outerLogical = { outerCurrent.Logical("Scenario.OuterAsync", -1),
+                outerParent.Logical("Scenario.OuterParentAsync", 1) };
+            var scenario = new StitchScenario
+            {
+                Sync = new[] { work, innerCurrent, Frame.V1MoveNextAsDispatcher }
+                    .Concat(betweenFrames)
+                    .Concat(new[] { outerCurrent, Frame.V1MoveNextAsDispatcher })
+                    .Concat(root).ToArray(),
+                AsyncSegments = new[]
+                {
+                    new AsyncSegment(AsyncCallstackKind.StateMachineAsync,
+                        new[] { outerLogical[0], outerLogical[1] }, new[] { 0, 1 }),
+                    new AsyncSegment(AsyncCallstackKind.StateMachineAsync,
+                        new[] { innerLogical[0], innerLogical[1] }, new[] { 0, 1 }),
+                },
+                ExpectedStitched = new[] { work, innerLogical[0], innerLogical[1] }
+                    .Concat(expectedAdapterSpan)
+                    .Concat(outerLogical)
+                    .Concat(root).ToArray(),
+                EnableFrameAnnotations = true,
+                EnableInfrastructureCleanup = true,
+                VerifySampleWeights = true,
+                ExpectedDiagnostics = new CallStackDiagnosticsExpectation
+                {
+                    SegmentsProcessed = 4,
+                    V1InlineFallbackUsed = 4,
+                    AsyncInfrastructureFramesCollapsed = interrupted ? 0 : hasLeadingUnclassifiedFrame ? 4 : 2,
+                    AsyncReentrantHandoffFramesCollapsed = hasAdjacentInfrastructure && !hasLeadingUnclassifiedFrame ? 2 : 0,
+                },
+            };
+
+            scenario.AssertProductionStitch();
+        }
+
+        [Theory]
+        [InlineData(false, false, false)]
         [InlineData(false, true, false)]
         [InlineData(false, false, true)]
         [InlineData(false, true, true)]
@@ -81,7 +152,7 @@ namespace TraceEventTests
                     Assert.Same(active.Context, machinery.Context);
                     Assert.Equal(helper.SymbolName, context.TraceLog.CodeAddresses[machinery.CodeAddress].FullMethodName);
                     Assert.Equal(enableInfrastructureCleanup
-                        ? AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames
+                        ? AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames
                         : AsyncProfilerStitchedFramePresentation.Native, machinery.Presentation);
                     Assert.Equal(callees.Length + 1, context.Frames.IndexOf(active));
                 },
@@ -93,7 +164,7 @@ namespace TraceEventTests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public void AsyncMachineryMarkers_MergeOnlyForTheSameCapturedRuntimeOwner(bool nativeAlias)
+        public void AsyncMachineryMarkers_MergeAcrossCapturedRuntimeOwners(bool nativeAlias)
         {
             Frame first = Frame.Library(@"C:\runtime-a\System.Private.CoreLib.dll",
                 "System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1.GetStateMachineBox", "GetBox");
@@ -104,8 +175,7 @@ namespace TraceEventTests
             Frame current = body.Logical("Scenario.CurrentAsync", -1);
             Frame callee = Frame.App("Observer.ArbitraryCallee");
             Frame[] tail = { current, Frame.ThreadPoolDispatch, Frame.WorkerThreadStart };
-            Frame[] markers = nativeAlias
-                ? new[] { first.DispatcherFrames() } : new[] { first.DispatcherFrames(), second.DispatcherFrames() };
+            Frame[] markers = { first.DispatcherFrames() };
             var scenario = new StitchScenario
             {
                 Kind = AsyncCallstackKind.StateMachineAsync,
@@ -137,15 +207,10 @@ namespace TraceEventTests
                 AssertTransformContext = context =>
                 {
                     AsyncProfilerStitchedFrame[] actual = context.Frames.Where(frame =>
-                        frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames).ToArray();
-                    Assert.Equal(nativeAlias ? 1 : 2, actual.Length);
+                        frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames).ToArray();
+                    Assert.Single(actual);
                     Assert.All(actual, frame => Assert.Same(context.Segments[0], frame.Context));
                     Assert.Equal(first.SymbolName, context.TraceLog.CodeAddresses[actual[0].CodeAddress].FullMethodName);
-                    if (!nativeAlias)
-                    {
-                        Assert.Same(context.GetRuntimeSupport(actual[0].CodeAddress), context.GetRuntimeSupport(actual[1].CodeAddress));
-                        Assert.NotEqual(context.GetHostModuleOwner(actual[0].CodeAddress), context.GetHostModuleOwner(actual[1].CodeAddress));
-                    }
                 },
             };
 
@@ -162,7 +227,7 @@ namespace TraceEventTests
             {
                 Assert.Single(context.Frames.TakeWhile(frame =>
                     frame.SyncFrameKind != AsyncProfilerStitchSyncFrameKind.V1StateMachineBody).Where(frame =>
-                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames));
+                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames));
                 Assert.Equal(2, context.Frames.Count(frame =>
                     frame.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
                     frame.SyncFrameKind == AsyncProfilerStitchSyncFrameKind.V1StateMachineBody));
@@ -173,6 +238,45 @@ namespace TraceEventTests
                     frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget));
                 Assert.Equal(1, target.SegmentFrameIndex);
                 Assert.Equal(1, target.Context.GetExceptionCompletedFrameCount(context.TimestampQpc));
+            };
+            scenario.AssertProductionStitch();
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void V1ExceptionMachinery_FoldsFaultedContinuationStepWithoutCallStackContext(bool interrupted)
+        {
+            // Frames without an active call stack cannot use verified dispatch spans, so only the fault-span rule can
+            // fold TrySetException between RunContinuations and the faulted builder. A different leafward frame keeps it.
+            StitchScenario scenario = CreateV1ExceptionMachineryScenario(inline: true, resumedByV2Dispatch: true);
+            scenario.EnableInfrastructureCleanup = false;
+            scenario.ExpectedStitched = scenario.ExpectedWithoutInfrastructureCleanup.ToArray();
+            scenario.ExpectedDiagnostics.AsyncInfrastructureFramesCollapsed = 0;
+            scenario.ExpectedDiagnostics.ProfilerEnvelopeFramesCollapsed = 0;
+            scenario.AssertTransformContext = context =>
+            {
+                Func<AsyncProfilerStitchedFrame, bool> isStep = frame =>
+                    frame.CodeAddress != CodeAddressIndex.Invalid &&
+                    context.TraceLog.CodeAddresses[frame.CodeAddress].FullMethodName.Contains("Task.TrySetException");
+                var frames = context.Frames.Select(frame => frame.Origin == AsyncProfilerStitchedFrameOrigin.Sync
+                    ? AsyncProfilerStitchedFrame.CreateSync(
+                        new AsyncProfilerStitchSyncFrame(frame.CodeAddress, frame.Method, frame.SyncClassification), context: null)
+                    : frame).ToList();
+                int step = frames.FindIndex(frame => isStep(frame));
+                Assert.True(step > 0);
+                if (interrupted)
+                {
+                    AsyncProfilerStitchedFrame body = frames.First(frame =>
+                        frame.SyncFrameKind == AsyncProfilerStitchSyncFrameKind.V1StateMachineBody);
+                    frames[step - 1] = AsyncProfilerStitchedFrame.CreateSync(
+                        new AsyncProfilerStitchSyncFrame(body.CodeAddress, body.Method, body.SyncClassification), context: null);
+                }
+
+                var state = CreateOptionalInfrastructureTransformState(context, frames, includePlacement: false);
+                new AsyncProfilerInfrastructureCleanupTransformPass().Apply(state);
+                Assert.Equal(interrupted, frames.Any(frame =>
+                    isStep(frame) && frame.Presentation == AsyncProfilerStitchedFramePresentation.Native));
             };
             scenario.AssertProductionStitch();
         }
@@ -200,7 +304,7 @@ namespace TraceEventTests
             scenario.AssertTransformContext = context =>
             {
                 AsyncProfilerStitchedFrame marker = Assert.Single(context.Frames.Where(frame =>
-                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames));
+                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames));
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
                 Assert.Equal(scenario.Sync[1].SymbolName, context.TraceLog.CodeAddresses[marker.CodeAddress].FullMethodName);
                 AsyncProfilerStitchedFrame current = Assert.Single(context.Frames.Where(frame =>
@@ -498,7 +602,7 @@ namespace TraceEventTests
                 .Where((frame, i) => i != 4).ToArray();
             scenario.ExpectedStitched = scenario.Sync.Take(4)
                 .Concat(scenario.ExpectedStitched.Skip(2).Where(frame =>
-                    frame.Label != "[Async dispatcher frames]")).ToArray();
+                    frame.Label != "[Async infrastructure frames]")).ToArray();
             scenario.ExpectedDiagnostics.AsyncInfrastructureFramesCollapsed = 2;
             scenario.ExpectedDiagnostics.ProfilerEnvelopeFramesCollapsed = 0;
             scenario.AssertProductionStitch();
@@ -517,7 +621,7 @@ namespace TraceEventTests
                 AsyncProfilerStitchedFrame completing = Assert.Single(context.Frames.Where(frame =>
                     frame.Origin == AsyncProfilerStitchedFrameOrigin.V1CompletedBody));
                 AsyncProfilerStitchedFrame marker = Assert.Single(context.Frames.Where(frame =>
-                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames));
+                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames));
                 Assert.Same(completing.Context, marker.Context);
                 Assert.Contains("TaskAwaiter+", context.TraceLog.CodeAddresses[marker.CodeAddress].FullMethodName);
                 Assert.Equal(0, completing.Segment.FrameStateAt(completing.SegmentFrameIndex));
@@ -852,6 +956,61 @@ namespace TraceEventTests
             scenario.AssertProductionStitch();
         }
 
+        /// <summary>
+        /// A V1 task without continuations sets its result straight into the profiler's method-completion emitter,
+        /// optionally through a public builder SetResult frame.
+        /// The emitter is owned profiler infrastructure and folds with the completion frames.
+        /// </summary>
+        [Theory]
+        [InlineData(null, 6, 4)]
+        [InlineData("System.Runtime.CompilerServices.AsyncValueTaskMethodBuilder`1[System.Int64].SetResult(!0)", 8, 6)]
+        [InlineData("System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1[System.Int64].SetResult(!0)", 8, 6)]
+        public void V1CompletionMachinery_FoldsTheProfilerMethodCompletionEmitter(string builderSetResult, int infrastructureFramesCollapsed, int envelopeFramesCollapsed)
+        {
+            StitchScenario scenario = CreateV1CompletionMachineryScenario();
+            Frame emitter = Frame.CoreLib(
+                "System.Runtime.CompilerServices.AsyncProfiler+CompleteAsyncMethod.Complete(value class System.Runtime.CompilerServices.AsyncStateMachineDispatcherInfo&)",
+                "Profiler.CompleteAsyncMethod");
+            Frame[] prefix = builderSetResult == null
+                ? new[] { emitter, scenario.Sync[5] }
+                : new[] { emitter, scenario.Sync[5], Frame.CoreLib(builderSetResult, "Builder.SetResult") };
+            scenario.Sync = prefix.Concat(scenario.Sync.Skip(6)).ToArray();
+            scenario.ExpectedWithoutInfrastructureCleanup = prefix
+                .Concat(scenario.ExpectedWithoutInfrastructureCleanup.Skip(6)).ToArray();
+            scenario.ExpectedStitched = new[] { emitter.DispatcherFrames() }
+                .Concat(scenario.ExpectedStitched.Skip(2)).ToArray();
+            scenario.ExpectedDiagnostics.AsyncInfrastructureFramesCollapsed = infrastructureFramesCollapsed;
+            scenario.ExpectedDiagnostics.ProfilerEnvelopeFramesCollapsed = envelopeFramesCollapsed;
+            scenario.AssertProductionStitch();
+        }
+
+        /// <summary>
+        /// A completed V1 body resumes an unowned V2 task's continuations, which inline-resume an unrelated state
+        /// machine box whose call stack has not started yet. The unowned leafward frames must not stop the completion
+        /// sequence from folding, and they still get the guarded per-frame cleanup.
+        /// </summary>
+        [Fact]
+        public void V1CompletionMachinery_UnownedLeafwardHandoffDoesNotProtectTheCompletion()
+        {
+            StitchScenario scenario = CreateV1CompletionMachineryScenario();
+            Frame box = Frame.CoreLib(
+                "System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1+AsyncStateMachineBox`1[System.__Canon,Scenario+<FetchAsync>d__14].MoveNext()",
+                "OtherBox.MoveNext");
+            Frame[] original = scenario.Sync.Take(6).ToArray();
+            Frame[] prefix =
+            {
+                box, original[2], original[3], original[4], Frame.V2InstrumentedDispatch, Frame.V2Dispatch,
+                original[3], original[4], original[5],
+            };
+            scenario.Sync = prefix.Concat(scenario.Sync.Skip(6)).ToArray();
+            scenario.ExpectedWithoutInfrastructureCleanup = prefix
+                .Concat(scenario.ExpectedWithoutInfrastructureCleanup.Skip(6)).ToArray();
+            scenario.ExpectedStitched = new[] { box.DispatcherFrames() }
+                .Concat(scenario.ExpectedStitched.Skip(2)).ToArray();
+            scenario.ExpectedDiagnostics.AsyncInfrastructureFramesCollapsed = 20;
+            scenario.AssertProductionStitch();
+        }
+
         [Fact]
         public void V1CompletionMachinery_UsesTheStructuralCanonicalMethodResolver()
         {
@@ -1048,7 +1207,7 @@ namespace TraceEventTests
                     ? new[] { new AsyncProfilerCallStackPlacement(callStack, 0, frames.Count, dispatch: dispatch) } : null);
         }
 
-        private static StitchScenario CreateV1ExceptionMachineryScenario(bool inline)
+        private static StitchScenario CreateV1ExceptionMachineryScenario(bool inline, bool resumedByV2Dispatch = false)
         {
             StitchScenario scenario = CreateYieldRuntimeBridgeScenario(AsyncCallstackKind.StateMachineAsync);
             Frame body = scenario.Sync[1];
@@ -1068,6 +1227,21 @@ namespace TraceEventTests
                 Frame.CoreLib("System.Threading.Tasks.Task.AddException(System.Object,System.Boolean)", "Task.AddException"),
                 Frame.CoreLib("System.Threading.Tasks.Task.TrySetException(System.Object)", "Task.TrySetException"),
             };
+            if (resumedByV2Dispatch)
+            {
+                // A faulted V1 child completed by a V2 dispatch: the TrySetException step between the dispatch's task
+                // continuations and the child's builder is fault plumbing and folds into the dispatch marker.
+                prefix = new[]
+                {
+                    Frame.V2InstrumentedDispatch,
+                    Frame.V2Dispatch,
+                    Frame.CoreLib("System.Threading.Tasks.Task.RunContinuations", "Task.RunContinuations"),
+                    Frame.CoreLib("System.Threading.Tasks.Task.TrySetException(System.Object)", "Task.TrySetException"),
+                    Frame.CoreLib(
+                        "System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1[System.Int64].SetException(System.Exception,System.Threading.Tasks.Task`1<System.Int64>&)",
+                        "Builder.SetExceptionTask"),
+                };
+            }
             Frame builder = Frame.CoreLib(
                 "System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1[System.Int64].SetException(System.Exception)",
                 "Builder.SetException");
@@ -1093,7 +1267,7 @@ namespace TraceEventTests
                 V1InfrastructureFramesCollapsed = 2,
                 V1SynchronousMoveNextFramesNormalized = 4,
                 AsyncInfrastructureFramesCollapsed = (prefix.Length + 2) * 2,
-                ProfilerEnvelopeFramesCollapsed = inline ? 4 : 6,
+                ProfilerEnvelopeFramesCollapsed = resumedByV2Dispatch ? 2 : inline ? 4 : 6,
             };
             return scenario;
         }

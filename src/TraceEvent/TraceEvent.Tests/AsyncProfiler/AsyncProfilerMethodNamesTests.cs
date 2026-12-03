@@ -141,6 +141,24 @@ namespace TraceEventTests
             "Namespace.Type+<<Run>g__Inner|1_0>d.MoveNext()",
             "Namespace.Type.<Run>g__Inner|1_0",
             "d")]
+        // Enclosing generic type arguments attached to a nested state machine move to the declaring type.
+        [InlineData(
+            "System.Text.Json.Serialization.Metadata.JsonTypeInfo`1+<SerializeAsync>d__16[System.Int64].MoveNext()",
+            "System.Text.Json.Serialization.Metadata.JsonTypeInfo`1[System.Int64].SerializeAsync",
+            "d__16")]
+        [InlineData(
+            "Namespace.Type`1+<<Run>g__Inner|1_0>d[Other.Type+Nested].MoveNext()",
+            "Namespace.Type`1[Other.Type+Nested].<Run>g__Inner|1_0",
+            "d")]
+        // A generic state machine keeps only its own arguments; the leading enclosing ones move.
+        [InlineData(
+            "Namespace.Type`1+<RunAsync>d__1`1[System.Int64,System.String].MoveNext()",
+            "Namespace.Type`1[System.Int64].RunAsync",
+            "d__1`1[System.String]")]
+        [InlineData(
+            "Namespace.Type`2+<RunAsync>d__1`1[System.Int64,System.Collections.Generic.List`1[System.Byte],System.String].MoveNext()",
+            "Namespace.Type`2[System.Int64,System.Collections.Generic.List`1[System.Byte]].RunAsync",
+            "d__1`1[System.String]")]
         public void TryGetLogicalStateMachineMethodName_ReturnsGeneratedSuffix(
             string methodName, string expectedLogicalName, string expectedStateMachineSuffix)
         {
@@ -168,6 +186,7 @@ namespace TraceEventTests
         [InlineData("Namespace.Type+<>c+<<Run>b__0_0>d.MoveNext()", -1, "Namespace.Type.<>c.<Run>b__0_0 [state -1]")]
         [InlineData("Namespace.Type+<<Run>g__Inner|1_0>d.MoveNext()", 2, "Namespace.Type.<Run>g__Inner|1_0 [state 2]")]
         [InlineData("Namespace.Type`1+<<Run>b__0_0>d`1[MyApp.Payload].MoveNext()", null, "Namespace.Type`1.<Run>b__0_0`1[MyApp.Payload]")]
+        [InlineData("Namespace.Type`1+<RunAsync>d__16[System.Int64].MoveNext()", -1, "Namespace.Type`1[System.Int64].RunAsync [ordinal 16, state -1]")]
         public void LogicalStateMachineMethodName_LambdaAndLocalFunctionLabelsDoNotInventOrdinals(string methodName, int? state, string expected)
         {
             Assert.True(AsyncProfilerMethodNames.TryGetLogicalStateMachineMethodName(

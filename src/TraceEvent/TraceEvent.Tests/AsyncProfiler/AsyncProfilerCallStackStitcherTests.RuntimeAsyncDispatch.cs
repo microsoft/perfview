@@ -91,7 +91,7 @@ namespace TraceEventTests
                 result.Frames.Select(frame => frame.CodeAddress));
             Assert.All(result.Frames, frame => Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, frame.Origin));
             AsyncProfilerStitchedFrame marker = result.Frames[1];
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, marker.Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, marker.Presentation);
             Assert.Equal(Scenario.MI(90), marker.Method);
             Assert.Same(segment, marker.Context);
             Assert.Equal(AsyncProfilerStitchedFramePresentation.Native, result.Frames[0].Presentation);
@@ -130,7 +130,7 @@ namespace TraceEventTests
 
             Assert.Equal(new[] { 70, 71, 83, 84, 401, 88 }.Select(Scenario.CA),
                 result.Frames.Select(frame => frame.CodeAddress));
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, result.Frames[1].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, result.Frames[1].Presentation);
             Assert.Same(inner, result.Frames[1].Context);
             Assert.Equal(AsyncProfilerStitchedFrameOrigin.AsyncCurrent, result.Frames[3].Origin);
             Assert.Same(outer, result.Frames[3].Context);
@@ -169,7 +169,7 @@ namespace TraceEventTests
             AsyncProfilerStitchResult result = s.Run(sync, new[] { segment });
 
             Assert.DoesNotContain(result.Frames, frame =>
-                frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames);
+                frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames);
             Assert.Equal(obstruction != "invalid-slot",
                 result.Frames.Any(frame => frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncCaller));
             Assert.Single(result.SegmentPlacements);
@@ -404,7 +404,7 @@ namespace TraceEventTests
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, frame.Origin);
                 Assert.Same(segment, frame.Context);
             });
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, result.Frames[1].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, result.Frames[1].Presentation);
             AsyncProfilerStitchedFrame target = result.Frames[2];
             Assert.Equal(AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget, target.Origin);
             Assert.Equal(2, target.SegmentFrameIndex);
@@ -463,7 +463,7 @@ namespace TraceEventTests
                 result.Frames.Select(frame => frame.CodeAddress));
             AsyncProfilerStitchedFrame marker = result.Frames[physicalPrefixCount];
             Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, marker.Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, marker.Presentation);
             Assert.Same(segment, marker.Context);
             AsyncProfilerStitchedFrame target = result.Frames[physicalPrefixCount + 1];
             Assert.Equal(AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget, target.Origin);
@@ -480,6 +480,152 @@ namespace TraceEventTests
             Assert.Equal(0, result.Diagnostics.V2SyncLayoutUsed);
             Assert.Equal(2, result.Diagnostics.V2InfrastructureFramesCollapsed);
             Assert.Equal(0, result.Diagnostics.V2LeafWrapperDropped);
+        }
+
+        [Fact]
+        public void V2_InnerWrapperFreeDispatch_DoesNotClaimEnclosingWrapper()
+        {
+            var s = new Scenario();
+            s.MarkMethodCompletionObserved(AsyncCallstackKind.RuntimeAsync);
+            AsyncProfilerCallStack inner = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 400, 401, 402, 403, 404 }, new[] { 70, 71, 72, 73, 74 },
+                completions: Completed(4),
+                frameMethodIds: new ulong[] { 400, 401, 402, 403, 404 },
+                depth: 1);
+            AsyncProfilerCallStack outer = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 500, 501 }, new[] { 80, 81 });
+            var sync = new[]
+            {
+                s.Boundary(10, s_dispatchContinuation),
+                s.Boundary(11, s_dispatchContinuation),
+                s.Sync(12, 90),
+                s.Sync(13, 80),
+                s.Boundary(14, Wrapper(0)),
+                s.Boundary(15, s_dispatchContinuation),
+                s.Boundary(16, s_dispatchContinuation),
+                s.Sync(17, 99),
+                s.Sync(18, 98),
+            };
+
+            AsyncProfilerStitchResult result = s.RunWithHistory(sync, new[] { inner, outer }, CreateHistory(inner));
+
+            Assert.Equal(
+                new[] { Scenario.CA(10), Scenario.CA(404), Scenario.CA(12), Scenario.CA(13), Scenario.CA(501), Scenario.CA(17), Scenario.CA(18) },
+                result.Frames.Select(frame => frame.CodeAddress));
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, result.Frames[0].Presentation);
+            Assert.Same(inner, result.Frames[0].Context);
+            Assert.Equal(AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget, result.Frames[1].Origin);
+            Assert.Same(inner, result.Frames[1].Context);
+            Assert.Equal(AsyncProfilerStitchedFrameOrigin.AsyncCurrent, result.Frames[3].Origin);
+            Assert.Same(outer, result.Frames[3].Context);
+            Assert.Equal(2, result.Diagnostics.SegmentsProcessed);
+            Assert.Equal(0, result.Diagnostics.BoundariesNotFound);
+            Assert.Equal(0, result.Diagnostics.AdjacencyMismatches);
+            Assert.Equal(4, result.Diagnostics.V2InfrastructureFramesCollapsed);
+            Assert.Equal(2, result.SegmentPlacements.Count);
+        }
+
+        [Fact]
+        public void V2_InnerWrapperFreeDispatch_WithoutVerifiedProgressKeepsDispatchSliceAndStitchesOuter()
+        {
+            var s = new Scenario();
+            AsyncProfilerCallStack inner = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 400, 401 }, new[] { 70, 71 });
+            AsyncProfilerCallStack outer = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 500, 501 }, new[] { 80, 81 });
+            var sync = new[]
+            {
+                s.Boundary(10, s_dispatchContinuation),
+                s.Boundary(11, s_dispatchContinuation),
+                s.Sync(12, 90),
+                s.Sync(13, 80),
+                s.Boundary(14, Wrapper(0)),
+                s.Boundary(15, s_dispatchContinuation),
+                s.Boundary(16, s_dispatchContinuation),
+                s.Sync(17, 99),
+            };
+
+            AsyncProfilerStitchResult result = s.Run(sync, new[] { inner, outer });
+
+            AssertInnerDispatchSliceKeptAndOuterStitched(result, inner, outer);
+        }
+
+        [Fact]
+        public void V2_InnerWrapperFreeDispatch_WithoutLatestHistoryKeepsDispatchSliceAndStitchesOuter()
+        {
+            var s = new Scenario();
+            s.MarkMethodCompletionObserved(AsyncCallstackKind.RuntimeAsync);
+            AsyncProfilerCallStack inner = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 400, 401 }, new[] { 70, 71 },
+                completions: Completed(1),
+                frameMethodIds: new ulong[] { 400, 401 },
+                depth: 1);
+            AsyncProfilerCallStack outer = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 500, 501 }, new[] { 80, 81 });
+            AsyncProfilerCallStacksIndex index = CreateHistory(inner);
+            index.Add(inner.Thread, inner.FramesIndex, 99, 1, 0, 32, Qpc - 1, Qpc + 1,
+                Array.Empty<AsyncProfilerCallStack.CompletionDelta>(),
+                Array.Empty<AsyncProfilerCallStack.CompletionDelta>(), Array.Empty<long>());
+            var sync = new[]
+            {
+                s.Boundary(10, s_dispatchContinuation),
+                s.Boundary(11, s_dispatchContinuation),
+                s.Sync(12, 90),
+                s.Sync(13, 80),
+                s.Boundary(14, Wrapper(0)),
+                s.Boundary(15, s_dispatchContinuation),
+                s.Boundary(16, s_dispatchContinuation),
+                s.Sync(17, 99),
+            };
+
+            AsyncProfilerStitchResult result = s.RunWithHistory(sync, new[] { inner, outer }, index);
+
+            AssertInnerDispatchSliceKeptAndOuterStitched(result, inner, outer);
+        }
+
+        [Fact]
+        public void V2_InnerWrapperFreeDispatch_WithoutVerifiedOuterKeepsSyncLayout()
+        {
+            var s = new Scenario();
+            AsyncProfilerCallStack inner = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 400, 401 }, new[] { 70, 71 });
+            AsyncProfilerCallStack outer = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 500, 501 }, new[] { 80, 81 });
+            var sync = new[]
+            {
+                s.Boundary(10, s_dispatchContinuation),
+                s.Boundary(11, s_dispatchContinuation),
+                s.Sync(12, 90),
+                s.Sync(13, 91),
+                s.Boundary(14, Wrapper(0)),
+                s.Boundary(15, s_dispatchContinuation),
+                s.Boundary(16, s_dispatchContinuation),
+                s.Sync(17, 99),
+            };
+
+            AsyncProfilerStitchResult result = s.Run(sync, new[] { inner, outer });
+
+            Assert.Equal(sync.Select(frame => frame.CodeAddress), result.Frames.Select(frame => frame.CodeAddress));
+            Assert.All(result.Frames, frame => Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, frame.Origin));
+            Assert.Equal(1, result.Diagnostics.V2SyncLayoutUsed);
+            Assert.Equal(0, result.Diagnostics.SegmentsProcessed);
+            Assert.Empty(result.SegmentPlacements);
+        }
+
+        private static void AssertInnerDispatchSliceKeptAndOuterStitched(
+            AsyncProfilerStitchResult result, AsyncProfilerCallStack inner, AsyncProfilerCallStack outer)
+        {
+            Assert.Equal(
+                new[] { 10, 11, 12, 13, 501, 17 }.Select(Scenario.CA),
+                result.Frames.Select(frame => frame.CodeAddress));
+            Assert.All(result.Frames.Take(2), frame => Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, frame.Origin));
+            Assert.DoesNotContain(result.Frames, frame => ReferenceEquals(frame.Context, inner));
+            Assert.Equal(AsyncProfilerStitchedFrameOrigin.AsyncCurrent, result.Frames[3].Origin);
+            Assert.Same(outer, result.Frames[3].Context);
+            Assert.Equal(1, result.Diagnostics.V2SyncLayoutUsed);
+            Assert.Equal(2, result.Diagnostics.SegmentsProcessed);
+            Assert.Equal(0, result.Diagnostics.BoundariesNotFound);
+            Assert.Same(outer, Assert.Single(result.SegmentPlacements).CallStack);
         }
 
         [Theory]

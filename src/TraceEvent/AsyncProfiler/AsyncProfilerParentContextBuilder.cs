@@ -13,7 +13,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
     /// </summary>
     internal sealed class AsyncProfilerParentContextBuilder
     {
-        internal const int DefaultMaximumDepth = 1;
+        internal const int DefaultMaximumDepth = 8;
 
         /// <summary>
         /// Returns true if an active call stack has a recorded parent outside the active call-stack list.

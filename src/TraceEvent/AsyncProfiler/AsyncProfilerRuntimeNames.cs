@@ -37,6 +37,13 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             public const string LegacyDesktopClr = "mscorwks";
         }
 
+        internal static class TaskAwaiter
+        {
+            public const string Type = CompilerServicesNamespace + "TaskAwaiter";
+            public const string ValidateEnd = "ValidateEnd";
+            public const string HandleNonSuccessAndDebuggerNotification = "HandleNonSuccessAndDebuggerNotification";
+        }
+
         // Generated resume stubs can belong to an application module, not CoreLib.
         internal static class DynamicMethods
         {
@@ -124,6 +131,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             public const string Type = CompilerServicesNamespace + "AsyncProfiler";
             public const string CallstackType = Type + "+AsyncCallstack";
             public const string ResumeContextType = Type + "+ResumeAsyncContext";
+            public const string CompleteMethodType = Type + "+CompleteAsyncMethod";
             public const string EventSourceType = CompilerServicesNamespace + "AsyncProfilerEventSource";
             public const string DiagnosticsType = CompilerServicesNamespace + "AsyncStateMachineDiagnostics`1";
             public const string DispatcherInfoType = CompilerServicesNamespace + "AsyncStateMachineDispatcherInfo";
@@ -132,6 +140,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             public const string EmitCallstack = "EmitAsyncCallstack";
             public const string EmitEvent = "EmitEvent";
             public const string Resume = "Resume";
+            public const string Complete = "Complete";
         }
 
         // Task and Task<T> are exact declaring types, not arbitrary Task-nested helpers.
@@ -144,6 +153,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             public const string TrySetException = "TrySetException";
             public const string AddException = "AddException";
             public const string TrySetCanceled = "TrySetCanceled";
+            public const string FinishStageTwo = "FinishStageTwo";
             public const string AddTaskContinuation = "AddTaskContinuation";
             public const string SetContinuationForAwait = "SetContinuationForAwait";
             public const string UnsafeSetContinuationForAwait = "UnsafeSetContinuationForAwait";
@@ -154,6 +164,13 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             public const string Type = "System.Threading.Tasks.TaskCompletionSource";
             public const string GenericType = Type + "`1";
             public const string SetResult = "SetResult";
+        }
+
+        internal static class ValueTaskSourceAsTask
+        {
+            // Private adapter nested in both ValueTask and ValueTask<TResult>.
+            public const string Type = "System.Threading.Tasks.ValueTask+ValueTaskSourceAsTask";
+            public const string GenericType = "System.Threading.Tasks.ValueTask`1+ValueTaskSourceAsTask";
         }
 
         internal static class TaskExceptionHolder
@@ -171,9 +188,21 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         internal static class RuntimeAsyncTaskContinuation
         {
-            public const string ResumeType =
-                CompilerServicesNamespace + "RuntimeAsyncTaskContinuation+TaskContinuationResume";
+            public const string Type = CompilerServicesNamespace + "RuntimeAsyncTaskContinuation";
+            public const string ResumeType = Type + "+TaskContinuationResume";
             public const string ResumeTaskContinuation = "ResumeTaskContinuation";
+            public const string GetResult = "GetResult";
+        }
+
+        internal static class AsyncHelpers
+        {
+            public const string ValueTaskSourceContinuationType =
+                CompilerServicesNamespace + "AsyncHelpers+ValueTaskSourceContinuation";
+            public const string GetResult = "GetResult";
+
+            // The V2 task that owns the dispatch loop (InstrumentedDispatchContinuations/DispatchContinuations).
+            public const string RuntimeAsyncTaskType = CompilerServicesNamespace + "AsyncHelpers+RuntimeAsyncTask`1";
+            public const string UnwindToPossibleHandler = "UnwindToPossibleHandler";
         }
 
         internal static class ExecutionContext

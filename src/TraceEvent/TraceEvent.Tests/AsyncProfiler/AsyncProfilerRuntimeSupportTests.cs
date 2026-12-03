@@ -60,6 +60,18 @@ namespace TraceEventTests
         [InlineData("System.Threading.Tasks.Task.RunContinuations()", true, RuntimeFrameKind.TaskContinuations)]
         [InlineData("System.Threading.Tasks.Task.RunContinuations()", false, AsyncProfilerStitchSyncFrameKind.None)]
         [InlineData("Other.Namespace.Task.RunContinuations()", true, AsyncProfilerStitchSyncFrameKind.None)]
+        [InlineData("System.Runtime.CompilerServices.RuntimeAsyncTaskContinuation.GetResult()", true, RuntimeFrameKind.V2ContinuationGetResult)]
+        [InlineData("System.Runtime.CompilerServices.AsyncHelpers+ValueTaskSourceContinuation.GetResult(ref byte)", true, RuntimeFrameKind.V2ContinuationGetResult)]
+        [InlineData("System.Runtime.CompilerServices.TaskAwaiter.GetResult()", true, AsyncProfilerStitchSyncFrameKind.AwaiterHelper)]
+        [InlineData("System.Runtime.CompilerServices.OtherContinuation.GetResult()", true, AsyncProfilerStitchSyncFrameKind.None)]
+        [InlineData("System.Threading.Tasks.ValueTask`1+ValueTaskSourceAsTask+<>c[System.Boolean].<.cctor>b__4_0(class System.Object)", true, RuntimeFrameKind.ValueTaskSourceAsTaskAdapter)]
+        [InlineData("System.Threading.Tasks.ValueTask+ValueTaskSourceAsTask+<>c.<.cctor>b__4_0(class System.Object)", true, RuntimeFrameKind.ValueTaskSourceAsTaskAdapter)]
+        [InlineData("System.Threading.Tasks.ValueTask`1+ValueTaskSourceAsTask+GeneratedCallback[System.Int64].Invoke(class System.Object)", true, RuntimeFrameKind.ValueTaskSourceAsTaskAdapter)]
+        [InlineData("System.Threading.Tasks.ValueTask`1+ValueTaskSourceAsTask+Callback.Run()", true, RuntimeFrameKind.ValueTaskSourceAsTaskAdapter)]
+        [InlineData("System.Threading.Tasks.ValueTask`1+ValueTaskSourceAsTask.Process()", true, AsyncProfilerStitchSyncFrameKind.None)]
+        [InlineData("System.Threading.Tasks.ValueTask`1+ValueTaskSourceAsTask+<>c[System.Boolean].<.cctor>b__4_0(class System.Object)", false, AsyncProfilerStitchSyncFrameKind.None)]
+        [InlineData("System.Threading.Tasks.ValueTask`1+ValueTaskSourceAsTaskLookalike+<>c[System.Boolean].<.cctor>b__4_0(class System.Object)", true, AsyncProfilerStitchSyncFrameKind.None)]
+        [InlineData("System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1+ValueTaskSourceAsTask+<>c[System.Boolean].<.cctor>b__4_0(class System.Object)", true, AsyncProfilerStitchSyncFrameKind.None)]
         [InlineData("System.Runtime.CompilerServices.AsyncProfiler+ResumeAsyncContext.Resume()", true, RuntimeFrameKind.ProfilerResume)]
         [InlineData("System.Runtime.CompilerServices.AsyncProfiler+ResumeAsyncContext.Resume()", false, AsyncProfilerStitchSyncFrameKind.None)]
         [InlineData("System.Runtime.CompilerServices.ValueTaskAwaiter.System.Runtime.CompilerServices.IStateMachineBoxAwareAwaiter.AwaitUnsafeOnCompleted(class System.Runtime.CompilerServices.IAsyncStateMachineBox)", true, RuntimeFrameKind.V1AwaiterRegistration)]
@@ -285,6 +297,24 @@ namespace TraceEventTests
             }
         }
 
+        [Theory]
+        [InlineData("AsyncProfilerAsyncStateMachineBox`1[System.Int64,App+<Run>d__1].MoveNextAsDispatcher()", true, "App+<Run>d__1")]
+        [InlineData("AsyncProfilerAsyncStateMachineBox`1[System.Int64,App+<Run>d__1].MoveNextAsDispatcher()", false, null)]
+        [InlineData("AsyncProfilerAsyncStateMachineBox`1[System.Int64,App+<Run>d__1].MoveNext()", true, null)]
+        [InlineData("AsyncProfilerAsyncStateMachineBox`1.MoveNextAsDispatcher()", true, null)]
+        public void DispatcherOwner_ExtractsTheStateMachineOnlyFromAConstructedBoxDispatcher(string boxMethod, bool isHostModule, string expected)
+        {
+            string name = "System.Runtime.CompilerServices.AsyncTaskMethodBuilder`1+" + boxMethod;
+            foreach (AsyncProfilerRuntimeSupport support in InitialSupport())
+            {
+                Assert.Equal(expected != null, support.TryGetDispatcherStateMachineTypeName(name, isHostModule, out string type));
+                Assert.Equal(expected, type);
+            }
+
+            Assert.False(AsyncProfilerRuntimeSupport.Common.TryGetDispatcherStateMachineTypeName(
+                "System.Runtime.CompilerServices.AsyncStateMachineDispatcher.MoveNext()", true, out _));
+        }
+
         [Fact]
         public void BoundaryInfrastructureOverride_DoesNotChangeInheritedCarrierAndHelperRules()
         {
@@ -386,6 +416,42 @@ namespace TraceEventTests
                     new AsyncProfilerStitchSyncFrame(CodeAddressIndex.Invalid, MethodIndex.Invalid, kind), null);
                 Assert.False(support.IsOptionalInfrastructureFrame(frame, AsyncProfilerCallStackStitchBoundaryKind.None));
                 Assert.False(support.IsV1CompletionUnwindInfrastructure(frame, AsyncProfilerCallStackStitchBoundaryKind.None));
+            }
+        }
+
+        [Theory]
+        [InlineData("System.Runtime.CompilerServices.TaskAwaiter.ValidateEnd(class System.Threading.Tasks.Task)")]
+        [InlineData("System.Runtime.CompilerServices.TaskAwaiter.HandleNonSuccessAndDebuggerNotification(class System.Threading.Tasks.Task)")]
+        public void TaskAwaiterResultChecks_KeepAwaiterHelperKind(string name)
+        {
+            foreach (AsyncProfilerRuntimeSupport support in InitialSupport())
+            {
+                FrameClassification kind = support.ClassifySynchronousFrame(name, true);
+                Assert.Equal(AsyncProfilerStitchSyncFrameKind.AwaiterHelper, kind.Kind);
+                Assert.Equal(RuntimeFrameKind.V2AwaiterResultCheck, kind.RuntimeKind);
+                Assert.True(support.IsProfilerDispatchInfrastructure(kind));
+                Assert.Equal(AsyncProfilerStitchSyncFrameKind.None, support.ClassifySynchronousFrame(name, false));
+            }
+        }
+
+        [Theory]
+        [InlineData("System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncTask`1[System.__Canon].UnwindToPossibleHandler(class System.Runtime.CompilerServices.Continuation,class System.Exception)", true)]
+        [InlineData("System.Private.CoreLib!System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncTask`1[System.Threading.Tasks.VoidTaskResult].UnwindToPossibleHandler(class System.Runtime.CompilerServices.Continuation,class System.Exception)", true)]
+        [InlineData("System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncTaskLookalike`1[System.Int64].UnwindToPossibleHandler(class System.Exception)", false)]
+        [InlineData("System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncTask`1[System.Int64].UnwindToPossibleHandlerExtra(class System.Exception)", false)]
+        [InlineData("Other.Namespace.AsyncHelpers+RuntimeAsyncTask`1[System.Int64].UnwindToPossibleHandler(class System.Exception)", false)]
+        public void V2DispatchExceptionRouting_ExtendsDispatchSpanOnly(string name, bool expected)
+        {
+            foreach (AsyncProfilerRuntimeSupport support in InitialSupport())
+            {
+                FrameClassification kind = support.ClassifySynchronousFrame(name, true);
+                Assert.Equal(expected, kind.RuntimeKind == RuntimeFrameKind.V2DispatchExceptionRouting);
+                Assert.Equal(expected, support.IsProfilerDispatchInfrastructure(kind));
+                Assert.Equal(AsyncProfilerStitchSyncFrameKind.None, kind.Kind);
+                Assert.Equal(AsyncProfilerStitchSyncFrameKind.None, support.ClassifySynchronousFrame(name, false));
+                var frame = AsyncProfilerStitchedFrame.CreateSync(
+                    new AsyncProfilerStitchSyncFrame(CodeAddressIndex.Invalid, MethodIndex.Invalid, kind), null);
+                Assert.False(support.IsOptionalInfrastructureFrame(frame, AsyncProfilerCallStackStitchBoundaryKind.None));
             }
         }
 

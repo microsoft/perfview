@@ -618,7 +618,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         /// <summary>
         /// Maximum parent contexts inserted per active call stack when <see cref="EnableParentContexts"/>
-        /// is enabled. Defaults to one; does not limit frames within a call stack or active nesting depth.
+        /// is enabled. Defaults to eight; does not limit frames within a call stack or active nesting depth.
         /// </summary>
         /// <exception cref="ArgumentOutOfRangeException">The value is not positive.</exception>
         public int MaximumParentContextDepth
@@ -697,7 +697,10 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// Does not add parent contexts or generate frame names.
         /// </remarks>
         /// <param name="structuralResult">The result produced by <see cref="AsyncProfilerCallStackStitcher"/>.</param>
-        /// <param name="segments">The active async segments used to produce the structural result.</param>
+        /// <param name="segments">
+        /// The active async segments used to produce the structural result. Call stacks the stitcher rejected
+        /// are excluded automatically.
+        /// </param>
         /// <param name="timestampQpc">The sample timestamp in the trace QPC domain.</param>
         /// <param name="classifyBoundary">Classifies runtime boundary methods for the trace.</param>
         /// <param name="traceLog">
@@ -726,6 +729,22 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 throw new ArgumentNullException(nameof(classifyBoundary));
             }
 
+            // Match the stack-source builder: passes must not see call stacks the stitcher rejected.
+            IReadOnlyList<AsyncProfilerCallStack> rejectedCallStacks = structuralResult.StitchingState.RejectedUnterminatedCallStacks;
+            if (rejectedCallStacks.Count > 0)
+            {
+                var activeSegments = new List<AsyncProfilerCallStack>(segments.Count);
+                foreach (AsyncProfilerCallStack segment in segments)
+                {
+                    if (!ContainsReference(rejectedCallStacks, segment))
+                    {
+                        activeSegments.Add(segment);
+                    }
+                }
+
+                segments = activeSegments;
+            }
+
             var frames = new List<AsyncProfilerStitchedFrame>(structuralResult.Frames);
             AsyncProfilerCallStackStitchingState stitchingState = structuralResult.StitchingState.Copy();
             var context = new AsyncProfilerCallStackTransformState(
@@ -752,6 +771,19 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         }
 
         #region private
+
+        private static bool ContainsReference(IReadOnlyList<AsyncProfilerCallStack> callStacks, AsyncProfilerCallStack callStack)
+        {
+            for (int i = 0; i < callStacks.Count; i++)
+            {
+                if (ReferenceEquals(callStacks[i], callStack))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         /// <summary>Builds the enabled pass order, followed by custom transforms in registration order.</summary>
         private AsyncProfilerCallStackTransform[] CreateTransforms()

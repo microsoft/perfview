@@ -37,16 +37,22 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 {
                     if (frame.Segment != null && frame.Segment.Kind == AsyncCallstackKind.StateMachineAsync)
                     {
-                        if (frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncCurrent)
-                        {
-                            // Remove V2 completion helpers that resumed the current V1 method.
-                            CollapseV2CompletionHandoff(context, i);
-                        }
+                        // Remove V2 completion helpers that resumed this V1 chain inline. The bridge is the same
+                        // whether the sample is in the V1 body or in its box or dispatcher frames.
+                        CollapseV2CompletionHandoff(context, i);
 
                         // Remove duplicate startup frames already represented by this async frame.
                         TryApplyReentrantV1Deduplication(context, i);
                     }
 
+                    continue;
+                }
+
+                if (frame.Origin == AsyncProfilerStitchedFrameOrigin.V1CompletedBody ||
+                    frame.Origin == AsyncProfilerStitchedFrameOrigin.V1CompletionReturn)
+                {
+                    // The completion work leafward is real; only the V2 bridge rootward of the chain is removed.
+                    CollapseV2CompletionHandoff(context, i);
                     continue;
                 }
 
@@ -64,8 +70,9 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
                 int end = i + startup.Length;
                 int builderCount = end - i - 1;
+
+                // Optimized code can inline the builder Start frames, leaving MoveNext directly under its kickoff.
                 bool canFoldStartupIntoKickoff =
-                    builderCount != 0 &&
                     end < frames.Count &&
                     context.TraceLog != null &&
                     IsMatchingV1Kickoff(context.TraceLog, frame, frames[end]);
@@ -1054,13 +1061,31 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             List<AsyncProfilerStitchedFrame> frames = context.Frames;
             AsyncProfilerStitchedFrame current = frames[currentIndex];
+            // Unsampled dispatch targets and completion-return frames carry only the captured code address; with the
+            // V1 context it still identifies which chain the bridge resumed.
+            bool hasCapturedIdentityOnly =
+                current.Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget ||
+                current.Origin == AsyncProfilerStitchedFrameOrigin.V1CompletionReturn;
             bool hasResolvedV1CurrentFrame =
                 current.Context != null &&
                 current.Context.Frames.Kind == AsyncCallstackKind.StateMachineAsync &&
-                current.Method != MethodIndex.Invalid && current.CodeAddress != CodeAddressIndex.Invalid;
+                (current.Method != MethodIndex.Invalid || hasCapturedIdentityOnly) &&
+                current.CodeAddress != CodeAddressIndex.Invalid;
             if (!hasResolvedV1CurrentFrame)
             {
                 return;
+            }
+
+            // A dispatch target inferred next to a different physical V1 body does not verify the resumption.
+            if (current.Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget)
+            {
+                for (int i = currentIndex - 1; i >= 0 && ReferenceEquals(frames[i].Context, current.Context); i--)
+                {
+                    if (frames[i].SyncFrameKind == AsyncProfilerStitchSyncFrameKind.V1StateMachineBody)
+                    {
+                        return;
+                    }
+                }
             }
 
             // Skip the V1 logical callers; the completion helpers must follow them.
@@ -1333,11 +1358,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return false;
             }
 
-            // Compare names without parameters, using dots for nested types.
+            // Compare names without parameters, using dots for nested types. Type arguments moved from the state
+            // machine onto the logical declaring type can still contain nested-type separators.
             kickoffMethod = AsyncProfilerMethodNames.GetMethodNameWithoutParameters(kickoffMethod);
             kickoffMethod = kickoffMethod.Replace('+', '.');
 
-            bool hasMatchingMethodName = string.Equals(logicalMethod, kickoffMethod, StringComparison.Ordinal);
+            bool hasMatchingMethodName = string.Equals(logicalMethod.Replace('+', '.'), kickoffMethod, StringComparison.Ordinal);
             return hasMatchingMethodName;
         }
 

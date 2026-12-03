@@ -267,7 +267,7 @@ namespace TraceEventTests
                     context.TraceLog.CodeAddresses[frame.CodeAddress].FullMethodName == "System.Threading.TimerQueueTimer.Fire");
                 AsyncProfilerStitchedFrame marker = Assert.Single(context.Frames.Where(frame =>
                     frame.Context == null &&
-                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames));
+                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames));
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
                 Assert.Equal(RuntimeFrameKind.TaskContinuations, marker.SyncClassification);
                 Assert.Equal("System.Threading.Tasks.Task.RunContinuations",
@@ -300,7 +300,7 @@ namespace TraceEventTests
             {
                 AsyncProfilerStitchedFrame[] markers = context.Frames.Where(frame =>
                     frame.Context == null &&
-                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames).ToArray();
+                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames).ToArray();
                 Assert.Equal(cleanup ? 1 : 0, markers.Length);
                 if (cleanup)
                 {
@@ -606,7 +606,7 @@ namespace TraceEventTests
                     Assert.All(context.Frames, frame =>
                         Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, frame.Origin));
                     Assert.Single(context.Frames.Where(frame =>
-                        frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames));
+                        frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames));
                 },
             };
 
@@ -693,7 +693,7 @@ namespace TraceEventTests
                 Assert.Equal(MethodIndex.Invalid, context.Frames[0].Method);
                 Assert.NotEqual(MethodIndex.Invalid, context.Frames[1].Method);
                 AsyncProfilerStitchedFrame marker = context.Frames[2];
-                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, marker.Presentation);
+                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, marker.Presentation);
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
                 Assert.Same(target.Context, marker.Context);
                 Assert.Equal(resumeStub ? "dynamicClass.IL_STUB_AsyncResume" : Frame.V2Wrapper(1).SymbolName,
@@ -1305,8 +1305,10 @@ namespace TraceEventTests
             scenario.AssertProductionStitch();
         }
 
-        [Fact]
-        public void V1AfterV2Completion_SynchronousStartupNormalization_DoesNotSkipTheHandoff()
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void V1AfterV2Completion_SynchronousStartupNormalization_DoesNotSkipTheHandoff(bool inlinedStart)
         {
             StitchScenario scenario = CreateV1AfterV2CompletionScenario();
             Frame generated = Frame.App("Scenario+<SynchronousChildAsync>d__62.MoveNext");
@@ -1314,12 +1316,14 @@ namespace TraceEventTests
                 "System.Runtime.CompilerServices.AsyncTaskMethodBuilder.Start(Scenario+<SynchronousChildAsync>d__62&)",
                 "AsyncTaskMethodBuilder.Start");
             Frame kickoff = Frame.App("Scenario.SynchronousChildAsync()");
-            Frame[] prefix = { generated, builder, kickoff };
+
+            // Optimized code can inline Start, leaving the generated MoveNext directly under its kickoff.
+            Frame[] prefix = inlinedStart ? new[] { generated, kickoff } : new[] { generated, builder, kickoff };
             scenario.Sync = prefix.Concat(scenario.Sync.Skip(1)).ToArray();
             scenario.ExpectedStitched = new[] { kickoff }.Concat(scenario.ExpectedStitched.Skip(1)).ToArray();
             scenario.ExpectedWithoutNormalization =
                 prefix.Concat(scenario.ExpectedWithoutNormalization.Skip(1)).ToArray();
-            scenario.ExpectedDiagnostics.V1SynchronousStartupFramesCollapsed = 4;
+            scenario.ExpectedDiagnostics.V1SynchronousStartupFramesCollapsed = inlinedStart ? 2 : 4;
             scenario.VerifySampleWeights = true;
 
             scenario.AssertProductionStitch();
@@ -1351,7 +1355,6 @@ namespace TraceEventTests
         [InlineData("BRT")]
         [InlineData("RTID")]
         [InlineData("BTID")]
-        [InlineData("BRID")]
         [InlineData("BRTI")]
         [InlineData("BRTD")]
         [InlineData("RBTID")]
@@ -1386,6 +1389,61 @@ namespace TraceEventTests
                 scenario.ExpectedWithoutNormalization.Take(3).Concat(tail).ToArray();
             scenario.ExpectedStitched = scenario.ExpectedWithoutNormalization;
             scenario.ExpectedDiagnostics.V2CompletionHandoffFramesCollapsed = 0;
+
+            scenario.AssertProductionStitch();
+        }
+
+        [Fact]
+        public void V1AfterV2Completion_WithoutTaskResultStep_CollapsesTheHandoff()
+        {
+            StitchScenario scenario = CreateV1AfterV2CompletionScenario();
+            Frame trySetResult = scenario.Sync[6];
+            scenario.Sync = scenario.Sync.Where(frame => frame != trySetResult).ToArray();
+            scenario.ExpectedWithoutNormalization =
+                scenario.ExpectedWithoutNormalization.Where(frame => frame != trySetResult).ToArray();
+            scenario.ExpectedDiagnostics.V2CompletionHandoffFramesCollapsed = 8;
+
+            scenario.AssertProductionStitch();
+        }
+
+        [Fact]
+        public void V1AfterV2Completion_DispatchTarget_CollapsesTheHandoff()
+        {
+            StitchScenario scenario = CreateV1AfterV2CompletionScenario();
+            Frame[] tail = scenario.Sync.Skip(4).ToArray();
+            Frame logicalCurrent = scenario.Async[0];
+            Frame logicalParent = scenario.Async[1];
+            Frame[] target = { Frame.V1MoveNextAsDispatcher, logicalCurrent, logicalParent };
+            scenario.Sync = new[] { Frame.V1MoveNextAsDispatcher, scenario.Sync[3] }.Concat(tail).ToArray();
+            scenario.ExpectedStitched = target.Concat(tail.Skip(5)).ToArray();
+            scenario.ExpectedWithoutNormalization = target.Concat(tail).ToArray();
+            scenario.AssertTransformContext = context =>
+                Assert.Single(context.Frames.Where(frame => frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget));
+
+            scenario.AssertProductionStitch();
+        }
+
+        [Fact]
+        public void V1CompletedUnwind_AfterV2Completion_CollapsesOnlyTheRootwardHandoff()
+        {
+            StitchScenario bridgeScenario = CreateV1AfterV2CompletionScenario();
+            Frame[] handoff = bridgeScenario.Sync.Skip(4).Take(5).ToArray();
+            StitchScenario scenario = CreateV1CompletedUnwindScenario(false);
+            int unwindLength = scenario.Sync.Length - 3;
+            Frame root = scenario.Async.Last().Logical("Scenario.RootAsync", -2);
+            Frame[] threadPool = { Frame.ThreadPoolDispatch, Frame.WorkerThreadStart };
+            scenario.Sync = scenario.Sync.Take(unwindLength + 1).Concat(handoff).Concat(threadPool).ToArray();
+            scenario.ExpectedStitched = new[] { root }.Concat(threadPool).ToArray();
+            scenario.ExpectedWithoutNormalization =
+                scenario.Sync.Where(frame => frame != Frame.V1MoveNextAsDispatcher).ToArray();
+            scenario.ExpectedDiagnostics = new CallStackDiagnosticsExpectation
+            {
+                SegmentsProcessed = 2,
+                V1CompletionUnwindFramesCollapsed = unwindLength * 2,
+                V2CompletionHandoffFramesCollapsed = 10,
+            };
+            scenario.AssertTransformContext = context =>
+                Assert.Single(context.Frames.Where(frame => frame.Origin == AsyncProfilerStitchedFrameOrigin.V1CompletionReturn));
 
             scenario.AssertProductionStitch();
         }

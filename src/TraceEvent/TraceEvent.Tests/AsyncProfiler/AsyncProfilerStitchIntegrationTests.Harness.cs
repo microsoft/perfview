@@ -416,6 +416,8 @@ namespace TraceEventTests
             public Frame[] FilteredOut { get; set; }
             public Frame OmitSymbolFor { get; set; }
             public AsyncSegment ContextParent { get; set; }
+            // Leaves ContextParent without end events, so it is still open at sample time and trace end.
+            public bool ContextParentOpen { get; set; }
             public int ParentMethodCompletions { get; set; }
             public int ParentExceptionCompletions { get; set; }
             public CallStackDiagnosticsExpectation ExpectedDiagnostics { get; set; }
@@ -476,10 +478,17 @@ namespace TraceEventTests
                         AsyncSegment[] expectedSegments = GetAsyncSegments().Reverse().ToArray();
                         long asyncProbeQpc = AsyncStartQpc + expectedSegments.Length;
                         IReadOnlyList<AsyncProfilerCallStack> segments = new AsyncProfilerCallStackComputer(traceLog).GetCallStacks(ProcessId, OsThreadId, asyncProbeQpc);
+                        if (ContextParentOpen)
+                        {
+                            // The open parent stays active at depth 0, rootward of the scenario's call stacks.
+                            Assert.Equal(99UL, segments[segments.Count - 1].DispatcherId);
+                            segments = segments.Take(segments.Count - 1).ToList();
+                        }
                         Assert.Equal(expectedSegments.Length, segments.Count);
+                        int depthOffset = ContextParentOpen ? 1 : 0;
                         for (int i = 0; i < expectedSegments.Length; i++)
                         {
-                            Assert.Equal(expectedSegments.Length - 1 - i, segments[i].Depth);
+                            Assert.Equal(expectedSegments.Length - 1 - i + depthOffset, segments[i].Depth);
                             Assert.Equal(Labels(expectedSegments[i].Frames),
                                 AsyncFrameLabels(traceLog, segments[i].Frames, expectedSegments[i]));
                             Assert.Equal(segments[i].Frames.FrameCount, segments[i].CapturedFrames.Count);
@@ -901,11 +910,11 @@ namespace TraceEventTests
                         segments[0].Kind == AsyncCallstackKind.RuntimeAsync
                             ? AsyncEventID.CreateRuntimeAsyncContext : AsyncEventID.CreateStateMachineAsyncContext,
                         StartQpc + 5, parent: 99, dispatcher: 1);
-                    if (ContextParent.Kind == AsyncCallstackKind.RuntimeAsync)
+                    if (!ContextParentOpen && ContextParent.Kind == AsyncCallstackKind.RuntimeAsync)
                     {
                         asyncBufferBuilder.SuspendRuntime(StartQpc + 8);
                     }
-                    else
+                    else if (!ContextParentOpen)
                     {
                         asyncBufferBuilder.Suspend(StartQpc + 8);
                     }
@@ -1621,7 +1630,7 @@ namespace TraceEventTests
                     rawSymbolName: "instance void [" + moduleName + "] " + methodSignature + "[Optimized]");
 
             public Frame DispatcherFrames() =>
-                new Frame(ModuleName, SymbolName, "[Async dispatcher frames]", Kind, WrapperIndex);
+                new Frame(ModuleName, SymbolName, "[Async infrastructure frames]", Kind, WrapperIndex);
 
             public Frame Logical(string label, int? state = null)
             {
@@ -1783,6 +1792,7 @@ namespace TraceEventTests
             public int V1CompletionUnwindFramesCollapsed { get; set; }
             public int V2SyncLayoutUsed { get; set; }
             public int V2LeafWrapperDropped { get; set; }
+            public int UnterminatedCallStacksRejected { get; set; }
 
             public void Assert(AsyncProfilerCallStackDiagnostics actual)
             {
@@ -1807,6 +1817,7 @@ namespace TraceEventTests
                 Xunit.Assert.Equal(V1CompletionUnwindFramesCollapsed, actual.V1CompletionUnwindFramesCollapsed);
                 Xunit.Assert.Equal(V2SyncLayoutUsed, actual.V2SyncLayoutUsed);
                 Xunit.Assert.Equal(V2LeafWrapperDropped, actual.V2LeafWrapperDropped);
+                Xunit.Assert.Equal(UnterminatedCallStacksRejected, actual.UnterminatedCallStacksRejected);
             }
         }
 

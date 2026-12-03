@@ -130,7 +130,7 @@ namespace TraceEventTests
             pipeline.EnableInfrastructureCleanup = true;
             pipeline.ApplyInPlace(context);
             Assert.Equal(new[] { CA(30), CA(31), CA(32) }, frames.Select(frame => frame.CodeAddress));
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[1].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[1].Presentation);
             Assert.Equal(1, diagnostics.AsyncInfrastructureFramesCollapsed);
         }
 
@@ -164,7 +164,7 @@ namespace TraceEventTests
             pipeline.ApplyInPlace(context);
 
             Assert.Equal(new[] { CA(30), CA(31), CA(33) }, frames.Select(frame => frame.CodeAddress));
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[1].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[1].Presentation);
             Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, frames[1].Origin);
             Assert.Null(frames[1].Context);
             Assert.Equal(2, diagnostics.AsyncInfrastructureFramesCollapsed);
@@ -186,9 +186,9 @@ namespace TraceEventTests
                     ? AsyncProfilerCallStackStitchBoundaryKind.V2DispatcherInfrastructure : AsyncProfilerCallStackStitchBoundaryKind.None, -1)));
 
             Assert.Equal(new[] { CA(30), CA(31), CA(32), CA(33) }, frames.Select(frame => frame.CodeAddress));
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[0].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[0].Presentation);
             Assert.Equal(AsyncProfilerStitchedFramePresentation.Native, frames[1].Presentation);
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[2].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[2].Presentation);
             Assert.Equal(AsyncProfilerStitchedFramePresentation.Native, frames[3].Presentation);
             Assert.Equal(2, diagnostics.AsyncInfrastructureFramesCollapsed);
         }
@@ -198,7 +198,7 @@ namespace TraceEventTests
         [InlineData(true, false)]
         [InlineData(false, true)]
         [InlineData(true, true)]
-        public void AsyncInfrastructureCleanup_PreservesDispatcherContextBoundaries(bool sameContext, bool builderHelper)
+        public void AsyncInfrastructureCleanup_MergesAdjacentMarkersAcrossContexts(bool sameContext, bool builderHelper)
         {
             AsyncProfilerCallStack leafContext = CallStack();
             AsyncProfilerCallStack rootContext = sameContext ? leafContext : CallStack();
@@ -218,16 +218,40 @@ namespace TraceEventTests
                 new AsyncProfilerCallStackStitchBoundaryInfo(builderHelper || ca == CA(32) ? AsyncProfilerCallStackStitchBoundaryKind.None :
                     AsyncProfilerCallStackStitchBoundaryKind.V1DispatcherInfrastructure, -1)));
 
-            Assert.Equal(sameContext ? 2 : 3, frames.Count);
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[0].Presentation);
+            Assert.Equal(2, frames.Count);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[0].Presentation);
             Assert.Same(leafContext, frames[0].Context);
-            if (!sameContext)
-            {
-                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[1].Presentation);
-                Assert.Same(rootContext, frames[1].Context);
-            }
             Assert.Equal(CA(32), frames[frames.Count - 1].CodeAddress);
             Assert.Equal(2, diagnostics.AsyncInfrastructureFramesCollapsed);
+        }
+
+        [Fact]
+        public void AsyncInfrastructureCleanup_MergesMarkerRunsWithoutCrossingVisibleFrames()
+        {
+            AsyncProfilerStitchedFrame marker1 = Sync(30, callStack: CallStack())
+                .WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames);
+            var frames = new List<AsyncProfilerStitchedFrame>
+            {
+                marker1,
+                Sync(31, callStack: CallStack()).WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames),
+                Sync(32, callStack: CallStack()).WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames),
+                Sync(33),
+                Sync(34, callStack: CallStack()).WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames),
+                Sync(35, callStack: CallStack()).WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames),
+            };
+            var diagnostics = new AsyncProfilerCallStackDiagnostics();
+            var context = Context(frames, diagnostics);
+            var pipeline = new AsyncProfilerCallStackTransformPipeline { EnableNormalization = false };
+
+            pipeline.ApplyInPlace(context);
+            Assert.Equal(6, frames.Count);
+            pipeline.EnableInfrastructureCleanup = true;
+            pipeline.ApplyInPlace(context);
+            Assert.Equal(new[] { CA(30), CA(33), CA(34) }, frames.Select(frame => frame.CodeAddress));
+            Assert.Equal(marker1, frames[0]);
+            Assert.Equal(0, diagnostics.AsyncInfrastructureFramesCollapsed);
+            pipeline.ApplyInPlace(context);
+            Assert.Equal(new[] { CA(30), CA(33), CA(34) }, frames.Select(frame => frame.CodeAddress));
         }
 
         [Fact]
@@ -250,7 +274,7 @@ namespace TraceEventTests
             pipeline.EnableInfrastructureCleanup = true;
             pipeline.ApplyInPlace(context);
             Assert.Equal(new[] { CA(34), CA(35), CA(36) }, frames.Select(frame => frame.CodeAddress));
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[0].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[0].Presentation);
             Assert.Equal(1, diagnostics.AsyncInfrastructureFramesCollapsed);
         }
 
@@ -282,7 +306,7 @@ namespace TraceEventTests
             pipeline.ApplyInPlace(context);
 
             Assert.Equal(new[] { CA(40), CA(41), CA(49), CA(50) }, frames.Select(frame => frame.CodeAddress));
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[1].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[1].Presentation);
             Assert.Equal(8, diagnostics.AsyncInfrastructureFramesCollapsed);
 
             pipeline.ApplyInPlace(context);
@@ -311,7 +335,7 @@ namespace TraceEventTests
             pipeline.ApplyInPlace(Context(frames, diagnostics));
 
             Assert.Equal(new[] { CA(60), CA(61), CA(64) }, frames.Select(frame => frame.CodeAddress));
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[1].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[1].Presentation);
             Assert.Equal(3, diagnostics.AsyncInfrastructureFramesCollapsed);
         }
 
@@ -387,7 +411,7 @@ namespace TraceEventTests
             pipeline.ApplyInPlace(Context(frames, diagnostics));
 
             Assert.Equal(CA(80), Assert.Single(frames).CodeAddress);
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[0].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[0].Presentation);
             Assert.Equal(2 + 3 * chainCount, diagnostics.AsyncInfrastructureFramesCollapsed);
         }
 
@@ -421,7 +445,7 @@ namespace TraceEventTests
             pipeline.ApplyInPlace(Context(frames, diagnostics));
 
             Assert.Equal(expected, new string(frames.ConvertAll(frame =>
-                frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames
+                frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames
                     ? 'M' : (char)frame.CodeAddress).ToArray()));
             Assert.Equal(collapsed, diagnostics.AsyncInfrastructureFramesCollapsed);
         }

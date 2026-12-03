@@ -19,7 +19,8 @@ namespace TraceEventTests
     public partial class AsyncProfilerCallStackStitcherTests
     {
         [Theory]
-        [InlineData(null, 1)]
+        [InlineData(null, 3)]
+        [InlineData(1, 1)]
         [InlineData(2, 2)]
         [InlineData(3, 3)]
         public void ParentContexts_RespectsDefaultAndExplicitParentDepth(int? maximumDepth, int expectedParents)

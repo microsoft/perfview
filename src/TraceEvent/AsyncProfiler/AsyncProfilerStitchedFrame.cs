@@ -95,9 +95,9 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         /// <summary>
         /// Represent a contiguous span of recognized V1/V2 runtime machinery as
-        /// <c>[Async dispatcher frames]</c>, retaining the span's leafmost physical frame identity.
+        /// <c>[Async infrastructure frames]</c>, retaining the span's leafmost physical frame identity.
         /// </summary>
-        AsyncDispatcherFrames,
+        AsyncInfrastructureFrames,
     }
 
     /// <summary>
@@ -163,11 +163,25 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// <summary>Creates a native frame with an optional uniquely resolved boxed state-machine method.</summary>
         public AsyncProfilerStitchSyncFrame(CodeAddressIndex codeAddress, MethodIndex method,
             FrameClassification classification, MethodIndex boxedStateMachineMethod)
+            : this(codeAddress, method, classification, boxedStateMachineMethod, MethodIndex.Invalid)
         {
+        }
+
+        /// <summary>
+        /// Creates a native frame with optional uniquely resolved state-machine methods for a box execution frame
+        /// and for a V1 dispatcher frame. A frame has one role, so at most one of them may be valid.
+        /// </summary>
+        public AsyncProfilerStitchSyncFrame(CodeAddressIndex codeAddress, MethodIndex method,
+            FrameClassification classification, MethodIndex boxedStateMachineMethod,
+            MethodIndex dispatcherStateMachineMethod)
+        {
+            System.Diagnostics.Debug.Assert(
+                boxedStateMachineMethod == MethodIndex.Invalid || dispatcherStateMachineMethod == MethodIndex.Invalid);
             CodeAddress = codeAddress;
             Method = method;
             Classification = classification;
-            BoxedStateMachineMethod = boxedStateMachineMethod;
+            m_isDispatcherStateMachineMethod = dispatcherStateMachineMethod != MethodIndex.Invalid;
+            m_stateMachineMethod = m_isDispatcherStateMachineMethod ? dispatcherStateMachineMethod : boxedStateMachineMethod;
         }
 
         /// <summary>The frame's code address (used to intern it and to classify it as an async boundary).</summary>
@@ -189,7 +203,26 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// <see cref="MethodIndex.Invalid"/>. Only the leafmost execution carrier preceding any physical
         /// async application body can use this identity for V1 alignment.
         /// </summary>
-        public readonly MethodIndex BoxedStateMachineMethod;
+        public MethodIndex BoxedStateMachineMethod =>
+            m_isDispatcherStateMachineMethod ? MethodIndex.Invalid : m_stateMachineMethod;
+
+        /// <summary>
+        /// The uniquely resolved state-machine method whose box runs this V1 dispatcher frame, or
+        /// <see cref="MethodIndex.Invalid"/>. A resolved method that differs from a call stack's resumed method
+        /// shows that this dispatcher belongs to other work. This is ownership evidence only, not a box carrier.
+        /// </summary>
+        public MethodIndex DispatcherStateMachineMethod =>
+            m_isDispatcherStateMachineMethod ? m_stateMachineMethod : MethodIndex.Invalid;
+
+        #region private
+
+        // Declared next to Classification so it occupies padding and the frame stays four ints.
+        private readonly bool m_isDispatcherStateMachineMethod;
+
+        // Box and dispatcher identities are mutually exclusive, so they share storage.
+        private readonly MethodIndex m_stateMachineMethod;
+
+        #endregion
     }
 
     /// <summary>
@@ -211,11 +244,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 frame.BoxedStateMachineMethod);
 
         /// <summary>
-        /// Displays a physical runtime frame as <c>[Async dispatcher frames]</c>, retaining its identity.
+        /// Displays a physical runtime frame as <c>[Async infrastructure frames]</c>, retaining its identity.
         /// </summary>
-        public static AsyncProfilerStitchedFrame CreateAsyncDispatcherFrames(AsyncProfilerStitchSyncFrame frame,
+        public static AsyncProfilerStitchedFrame CreateAsyncInfrastructureFrames(AsyncProfilerStitchSyncFrame frame,
             AsyncProfilerCallStack context) =>
-            CreateSync(frame, context).WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames);
+            CreateSync(frame, context).WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames);
 
         /// <summary>
         /// Creates a physically matched current async frame. With a box identity, creates a resumption target instead.

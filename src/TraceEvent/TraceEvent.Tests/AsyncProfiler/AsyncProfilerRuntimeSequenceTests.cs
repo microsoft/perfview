@@ -24,6 +24,10 @@ namespace TraceEventTests
         [InlineData("R", (int)AsyncProfilerRuntimeSequenceKind.TaskCompletion, 0)]
         [InlineData("RATS", (int)AsyncProfilerRuntimeSequenceKind.TaskCompletionChain, 0)]
         [InlineData("BRTII", (int)AsyncProfilerRuntimeSequenceKind.V2CompletionHandoff, 0)]
+        // Continuations run directly from the V2 dispatch pair without a task-result step.
+        [InlineData("BRID", (int)AsyncProfilerRuntimeSequenceKind.V2CompletionHandoff, 4)]
+        [InlineData("BRII", (int)AsyncProfilerRuntimeSequenceKind.V2CompletionHandoff, 0)]
+        [InlineData("BID", (int)AsyncProfilerRuntimeSequenceKind.V2CompletionHandoff, 0)]
         public void CommonAndCoreClr11_PreserveExistingLayouts(string pattern, int kind, int length)
         {
             var fixture = new SequenceFixture(pattern);
@@ -77,15 +81,15 @@ namespace TraceEventTests
         }
 
         [Fact]
-        public void OnePipeline_UsesEachCandidatesSupportAndRejectsCrossSupportSpans()
+        public void OnePipeline_UsesEachCandidatesSupportThenMergesAdjacentMarkersAndRejectsMixedSupportSequences()
         {
             var fixture = new SequenceFixture("RHTSRTS");
             var pipeline = new AsyncProfilerCallStackTransformPipeline { EnableInfrastructureCleanup = true };
             pipeline.ApplyInPlace(fixture.Context(ca =>
                 (int)ca < 4 ? fixture.Support : AsyncProfilerRuntimeSupport.Common));
-            Assert.Equal(new[] { 0, 4 }, fixture.Frames.Select(frame => (int)frame.CodeAddress));
+            Assert.Equal(new[] { 0 }, fixture.Frames.Select(frame => (int)frame.CodeAddress));
             Assert.All(fixture.Frames, frame =>
-                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frame.Presentation));
+                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frame.Presentation));
             Assert.Equal(7, fixture.Diagnostics.AsyncInfrastructureFramesCollapsed);
 
             fixture = new SequenceFixture("RHTS");
@@ -123,7 +127,7 @@ namespace TraceEventTests
             {
                 AsyncProfilerStitchedFrame.CreateSync(
                     new AsyncProfilerStitchSyncFrame((CodeAddressIndex)1, MethodIndex.Invalid, classification), null)
-                    .WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames),
+                    .WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames),
             };
             var context = new AsyncProfilerCallStackTransformState(
                 null, new List<AsyncProfilerCallStack>(), 1, _ => AsyncProfilerCallStackStitchBoundaryInfo.None,
@@ -209,7 +213,7 @@ namespace TraceEventTests
             public List<AsyncProfilerStitchedFrame> Frames { get; } = new List<AsyncProfilerStitchedFrame>();
             public AsyncProfilerCallStackDiagnostics Diagnostics { get; } = new AsyncProfilerCallStackDiagnostics();
             public string RemainingPhysicalPattern => new string(Frames
-                .Where(frame => frame.Presentation != AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames)
+                .Where(frame => frame.Presentation != AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames)
                 .Select(frame => m_pattern[(int)frame.CodeAddress]).ToArray());
 
             public AsyncProfilerCallStackTransformState Context(Func<CodeAddressIndex, AsyncProfilerRuntimeSupport> runtimeSupportResolver = null) =>

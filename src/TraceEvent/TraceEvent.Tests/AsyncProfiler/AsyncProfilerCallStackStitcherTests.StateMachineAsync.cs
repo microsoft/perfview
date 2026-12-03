@@ -115,7 +115,7 @@ namespace TraceEventTests
             AsyncProfilerStitchResult result = s.Run(sync, new[] { segment });
             AsyncProfilerStitchedFrame marker = result.Frames[0];
             Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, marker.Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, marker.Presentation);
             Assert.Equal(Scenario.CA(40), marker.CodeAddress);
             Assert.Same(segment, marker.Context);
             AsyncProfilerStitchedFrame current = result.Frames[1];
@@ -150,7 +150,7 @@ namespace TraceEventTests
                 new[] { s.BoxCarrier(40, 32), s.Sync(41, 31), s.Boundary(42, s_v1Dispatcher), s.Sync(43, 99) },
                 new[] { segment });
 
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, result.Frames[0].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, result.Frames[0].Presentation);
             Assert.Equal(2, result.Frames[1].SegmentFrameIndex);
             Assert.True(result.Frames[1].IsStateMachineBoxCarrier);
             Assert.Equal(4, result.Frames.Count);
@@ -192,7 +192,7 @@ namespace TraceEventTests
                 result.Frames.Select(frame => (frame.Origin, frame.CodeAddress, frame.SegmentFrameIndex)));
             Assert.DoesNotContain(result.Frames, frame => frame.IsStateMachineBoxCarrier);
             Assert.DoesNotContain(result.Frames, frame =>
-                frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames);
+                frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames);
         }
 
         [Theory]
@@ -231,7 +231,7 @@ namespace TraceEventTests
             Assert.Equal(Scenario.CA(41), result.Frames[1].CodeAddress);
             AsyncProfilerStitchedFrame marker = result.Frames[2];
             Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, marker.Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, marker.Presentation);
             Assert.Equal(Scenario.CA(42), marker.CodeAddress);
             Assert.Same(segment, marker.Context);
             AsyncProfilerStitchedFrame target = result.Frames[3];
@@ -268,7 +268,7 @@ namespace TraceEventTests
             Assert.Equal(1, result.Frames[0].SegmentFrameIndex);
             Assert.False(result.Frames[0].IsStateMachineBoxCarrier);
             Assert.DoesNotContain(result.Frames, frame =>
-                frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames);
+                frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames);
         }
 
         [Fact]

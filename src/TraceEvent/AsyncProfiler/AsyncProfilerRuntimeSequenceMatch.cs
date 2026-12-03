@@ -16,6 +16,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         ProfilerEntry,
         RuntimeResumptionBridge,
         TaskExceptionCompletion,
+        V2CompletedDispatchHandoff,
+        V2CompletedTaskContinuationHop,
     }
 
     /// <summary>Built-in presentation transforms supplied by runtime support.</summary>

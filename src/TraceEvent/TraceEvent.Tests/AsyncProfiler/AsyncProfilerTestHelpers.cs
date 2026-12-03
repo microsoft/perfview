@@ -292,12 +292,18 @@ namespace TraceEventTests
     /// <summary>Builds call stacks and stitched frames for tests that run below trace conversion.</summary>
     internal static class AsyncProfilerStackTestData
     {
+        /// <summary>
+        /// An end timestamp after every test sample. Call stacks closed here are bounded by end events;
+        /// pass <see cref="long.MaxValue"/> for a call stack still open at trace end.
+        /// </summary>
+        public const long ClosedEndQpc = long.MaxValue - 1;
+
         /// <summary>A single-frame state-machine call stack for tests that only need a non-null owner.</summary>
         public static AsyncProfilerCallStack CallStack() =>
             CallStack(new AsyncProfilerCallStackFrames(AsyncCallstackKind.StateMachineAsync, new ulong[] { 3 }, new[] { 0 }));
 
         public static AsyncProfilerCallStack CallStack(AsyncProfilerCallStackFrames frames, int depth = 0,
-            long startQpc = 0, long endQpc = long.MaxValue,
+            long startQpc = 0, long endQpc = ClosedEndQpc,
             AsyncProfilerCallStack.CompletionDelta[] methodCompletions = null,
             AsyncProfilerCallStack.CompletionDelta[] exceptionCompletions = null,
             byte continuationIndexBase = 0, byte wrapperCount = 32, long[] wrapperResets = null) =>

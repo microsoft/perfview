@@ -70,7 +70,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         /// <summary>
         /// The maximum number of historical parent contexts included per active async context when
-        /// <see cref="EnableParentContexts"/> is enabled. Defaults to one. Does not limit frames within a
+        /// <see cref="EnableParentContexts"/> is enabled. Defaults to eight. Does not limit frames within a
         /// context or simultaneously active nested contexts. Configure before stack generation.
         /// </summary>
         /// <exception cref="System.ArgumentOutOfRangeException">The value is not positive.</exception>

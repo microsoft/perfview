@@ -25,6 +25,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// before the boundary, skipping a recognized resume stub when present.</summary>
         public int AdjacencyMismatches;
 
+        /// <summary>Call stacks still open at trace end that were excluded from a sample because the physical stack
+        /// did not verify them. Their end events can be missing, so a later unrelated sample can still see them as
+        /// active.</summary>
+        public int UnterminatedCallStacksRejected;
+
         /// <summary>V2 segments whose completed-frame count came from the wrapper slot because normal
         /// <c>CompleteMethod</c> events were not observed in their configuration epoch.</summary>
         public int V2WrapperFallbackUsed;
@@ -154,6 +159,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             SegmentsProcessed = 0;
             BoundariesNotFound = 0;
             AdjacencyMismatches = 0;
+            UnterminatedCallStacksRejected = 0;
             V2WrapperFallbackUsed = 0;
             V1InlineFallbackUsed = 0;
             V1TruncatedSuffixFallbackUsed = 0;
@@ -184,6 +190,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             target.SegmentsProcessed += SegmentsProcessed;
             target.BoundariesNotFound += BoundariesNotFound;
             target.AdjacencyMismatches += AdjacencyMismatches;
+            target.UnterminatedCallStacksRejected += UnterminatedCallStacksRejected;
             target.V2WrapperFallbackUsed += V2WrapperFallbackUsed;
             target.V1InlineFallbackUsed += V1InlineFallbackUsed;
             target.V1TruncatedSuffixFallbackUsed += V1TruncatedSuffixFallbackUsed;

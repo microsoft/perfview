@@ -84,7 +84,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         /// <summary>
         /// Decodes a generated V1 MoveNext method and returns its source name and generated type suffix.
-        /// The suffix retains generic arguments; lambdas and local functions can have a bare <c>d</c> suffix.
+        /// The suffix retains the state machine's own generic arguments; arguments of an enclosing generic type move
+        /// to the logical declaring type. Lambdas and local functions can have a bare <c>d</c> suffix.
         /// </summary>
         public static bool TryGetLogicalStateMachineMethodName(string methodName, out string logicalName, out string stateMachineSuffix)
         {
@@ -112,8 +113,33 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             string declaringType = methodName.Substring(0, typeStart - 1).Replace('+', '.');
             string sourceMethod = stateMachineType.Substring(1, suffixStart - 2);
-            logicalName = declaringType + "." + sourceMethod;
             stateMachineSuffix = stateMachineType.Substring(suffixStart);
+
+            // Symbols attach an enclosing generic type's arguments to its innermost nested type, ahead of the
+            // nested type's own arguments. Arguments beyond the state machine's own arity belong to the declaring
+            // type, where the kickoff method's symbol has them.
+            int arguments = stateMachineSuffix.IndexOf('[');
+            if (arguments >= 0 && stateMachineSuffix[stateMachineSuffix.Length - 1] == ']')
+            {
+                int arityMarker = stateMachineSuffix.IndexOf('`', 0, arguments);
+                int ownArity = 0;
+                bool hasValidArity = arityMarker < 0 ||
+                    int.TryParse(stateMachineSuffix.Substring(arityMarker + 1, arguments - arityMarker - 1),
+                        NumberStyles.None, CultureInfo.InvariantCulture, out ownArity);
+                int enclosingEnd = hasValidArity ? FindEnclosingTypeArgumentsEnd(stateMachineSuffix, arguments, ownArity) : -1;
+                if (enclosingEnd == stateMachineSuffix.Length - 1)
+                {
+                    declaringType += stateMachineSuffix.Substring(arguments);
+                    stateMachineSuffix = stateMachineSuffix.Substring(0, arguments);
+                }
+                else if (enclosingEnd > arguments)
+                {
+                    declaringType += stateMachineSuffix.Substring(arguments, enclosingEnd - arguments) + "]";
+                    stateMachineSuffix = stateMachineSuffix.Substring(0, arguments) + "[" + stateMachineSuffix.Substring(enclosingEnd + 1);
+                }
+            }
+
+            logicalName = declaringType + "." + sourceMethod;
 
             return true;
         }
@@ -503,6 +529,64 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 else if (name[i] == ']' && --depth == 0)
                 {
                     return i + 1;
+                }
+            }
+
+            return -1;
+        }
+
+        /// <summary>
+        /// Returns the index of the separator that ends the enclosing type's arguments: the comma before the
+        /// state machine's own <paramref name="ownArity"/> arguments, or the closing bracket when it has none.
+        /// Returns -1 when the list is malformed or has no enclosing type arguments.
+        /// </summary>
+        private static int FindEnclosingTypeArgumentsEnd(string typeName, int argumentsStart, int ownArity)
+        {
+            int argumentCount = 1;
+            int depth = 0;
+            for (int i = argumentsStart + 1; i < typeName.Length - 1; i++)
+            {
+                char c = typeName[i];
+                if (c == '[')
+                {
+                    depth++;
+                }
+                else if (c == ']' && --depth < 0)
+                {
+                    return -1;
+                }
+                else if (c == ',' && depth == 0)
+                {
+                    argumentCount++;
+                }
+            }
+
+            int enclosingCount = argumentCount - ownArity;
+            if (depth != 0 || enclosingCount <= 0)
+            {
+                return -1;
+            }
+
+            if (ownArity == 0)
+            {
+                return typeName.Length - 1;
+            }
+
+            int separators = 0;
+            for (int i = argumentsStart + 1; i < typeName.Length - 1; i++)
+            {
+                char c = typeName[i];
+                if (c == '[')
+                {
+                    depth++;
+                }
+                else if (c == ']')
+                {
+                    depth--;
+                }
+                else if (c == ',' && depth == 0 && ++separators == enclosingCount)
+                {
+                    return i;
                 }
             }
 

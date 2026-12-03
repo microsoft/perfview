@@ -271,14 +271,66 @@ source's frame metadata, even when two frames display the same name.
 | `EnableInfrastructureCleanup` | Off | Groups verified async runtime frames. |
 | `EnableFrameAnnotations` | Off | Adds V1/V2 kind and V1 state to frame names. |
 | `EnableParentContexts` | Off | Adds the creating async context above each active one. |
-| `MaximumParentContextDepth` | 1 | How many parent contexts to add. |
+| `MaximumParentContextDepth` | 8 | How many parent contexts to add. |
 
 **Infrastructure cleanup** is not general framework filtering. It only
 groups a contiguous run of runtime frames that belong to the same call
 stack and the same runtime module, with nothing from the application in
 between. If removing the run would make a callee look like it was called
 directly by an application method, the run is replaced by an
-`[Async dispatcher frames]` marker instead.
+`[Async infrastructure frames]` marker instead. Directly adjacent markers
+are merged, including across contexts or runtime owners, unless a rejected
+sequence protects one of the markers or the rootward marker lies outside
+the verified cleanup range. The surviving marker retains the
+leafward frame's identity for custom transforms. When no logical frame was
+stitched (a whole-stack synchronous fallback), only a leaf profiler entry
+and its callees are protected; rootward frames get the same cleanup as a
+synchronous stack without one.
+
+On a V2 call stack's first dispatch, wrapper slot zero is the runtime's
+own continuation (instruction pointer zero), whose work is reading the
+awaited source's result. The continuation `GetResult` overloads and any
+adjacent `TaskAwaiter` result checks (`ValidateEnd`,
+`HandleNonSuccessAndDebuggerNotification`) directly above that dispatch's
+`[Async infrastructure frames]` marker are folded into it. Folding requires
+at least one continuation `GetResult` frame. The awaited source's own
+`GetResult` frames and any throw or exception-handling frames stay visible.
+
+When a V2 task completes, the runtime ends its call stack before
+`Task.TrySetResult`, `TrySetException` or `TrySetCanceled` runs the
+task's continuations. A continuation dispatched inline therefore sits on
+frames that belong to no call stack: `Task.RunContinuations`, an
+optional completion step (for a faulted or canceled task,
+`Task.FinishStageTwo` followed by `TrySetException` or `TrySetCanceled`),
+and the completed task's own `InstrumentedDispatchContinuations` /
+`DispatchContinuations` pair. Cleanup folds these frames into the
+`[Async infrastructure frames]` marker directly below them, repeating for
+chained completions. The fold requires this exact sequence, from the same
+runtime as the marker, with no other frame in between. The scheduler
+entry that started the outermost dispatch stays visible. A sample taken in
+a dispatch that has no active call stack, such as exception routing in a
+faulted task's continuations, uses that dispatch's own pair as the
+starting point, so a cascade of faulted tasks folds the same way. Exception
+routing on that dispatch (`RuntimeAsyncTask.UnwindToPossibleHandler`) is
+treated as part of the dispatch span.
+
+The same continuation hop also appears when a runtime completer, such as
+`Task.DelayPromise.CompleteTimedOut`, finishes a task whose continuation
+is a V2 call stack. The hop (`Task.RunContinuations` and an optional
+completion step) is folded into an `[Async infrastructure frames]` marker
+between that V2 call stack and the completer; the completer itself stays
+visible. This requires the completer to be a resolved frame from the same
+runtime as the hop. `TaskCompletionSource` completion chains are left to
+the resumption-bridge rules, and this fold runs after all other cleanup
+so it never pre-empts them.
+
+V1 tasks have a similar step: when a faulted or canceled V1 task's builder
+(`SetException`) starts a fault span, the `TrySetException` or
+`TrySetCanceled` frame between that span's marker and the task's
+`Task.RunContinuations` is folded into the marker, even when the frames
+belong to no active call stack. All three frames must come from the same
+runtime, with no other frame in between, so a cascade of faulted V1 tasks
+shows only the method bodies between markers.
 
 **Historical parents** show where an async operation was started, not
 what the parent was doing at the sample time. If both completion and

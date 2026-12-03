@@ -201,6 +201,194 @@ namespace TraceEventTests
         }
 
         [Theory]
+        [InlineData((int)AsyncCallstackKind.RuntimeAsync, false)]
+        [InlineData((int)AsyncCallstackKind.RuntimeAsync, true)]
+        [InlineData((int)AsyncCallstackKind.StateMachineAsync, false)]
+        [InlineData((int)AsyncCallstackKind.StateMachineAsync, true)]
+        public void OpenCallStackWithoutBoundary_IsRejected_ClosedCallStackStillAppends(int kindValue, bool open)
+        {
+            var s = new Scenario();
+            AsyncProfilerCallStack seg = s.Segment((AsyncCallstackKind)kindValue,
+                frameCodeAddrs: new[] { 600, 601 },
+                frameMethods:   new[] {  80,  81 },
+                endQpc: open ? long.MaxValue : AsyncProfilerStackTestData.ClosedEndQpc);
+            var sync = new[] { s.Sync(10, 1), s.Sync(11, 2) }; // no dispatcher frame
+
+            AsyncProfilerStitchResult result = s.Run(sync, new[] { seg });
+
+            // A closed call stack is bounded by its end events, so its callers are still appended.
+            // An open one may have lost those events, so the sample keeps only its physical frames.
+            var expected = open
+                ? new[] { Scenario.CA(10), Scenario.CA(11) }
+                : new[] { Scenario.CA(10), Scenario.CA(11), Scenario.CA(601) };
+            Assert.Equal(expected, result.Frames.Select(frame => frame.CodeAddress));
+            Assert.Equal(open ? 1 : 0, result.Diagnostics.UnterminatedCallStacksRejected);
+            Assert.Equal(open ? new[] { seg } : Array.Empty<AsyncProfilerCallStack>(),
+                result.StitchingState.RejectedUnterminatedCallStacks);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OpenV2CallStackWithCurrentMethodMismatch_IsRejected_EnclosingCallStackClaimsTheDispatcher(bool open)
+        {
+            var s = new Scenario();
+            AsyncProfilerCallStack stale = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                frameCodeAddrs: new[] { 700, 701 },
+                frameMethods:   new[] {  70,  71 },
+                endQpc: open ? long.MaxValue : AsyncProfilerStackTestData.ClosedEndQpc);
+            AsyncProfilerCallStack running = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                frameCodeAddrs: new[] { 200, 201 },
+                frameMethods:   new[] {  50,  51 });
+            var sync = new[] { s.Sync(10, 50), s.Boundary(11, Wrapper(0)), s.Sync(12, 99) };
+
+            AsyncProfilerStitchResult result = s.Run(sync, new[] { stale, running });
+
+            if (!open)
+            {
+                // A closed call stack keeps the existing soft-mismatch behavior.
+                Assert.Equal(0, result.Diagnostics.UnterminatedCallStacksRejected);
+                Assert.Contains(result.Frames, frame => frame.CodeAddress == Scenario.CA(701));
+                return;
+            }
+
+            AsyncProfilerStitchResult expected = s.Run(sync, new[] { running });
+            Assert.Equal(expected.Frames, result.Frames);
+            Assert.Equal(new[] { Scenario.CA(10), Scenario.CA(201), Scenario.CA(12) },
+                result.Frames.Select(frame => frame.CodeAddress));
+            Assert.Equal(1, result.Diagnostics.UnterminatedCallStacksRejected);
+            Assert.Equal(new[] { stale }, result.StitchingState.RejectedUnterminatedCallStacks);
+
+            // The final pass clears earlier notes, so the rejection note must name the call stack and reason.
+            AsyncProfilerStitchResult traced = s.Run(sync, new[] { stale, running }, trace: true);
+            Assert.Contains(traced.Diagnostics.Messages, m =>
+                m.Contains("Rejected 1 call stack") &&
+                m.Contains($"start QPC {stale.StartQpc}") &&
+                m.Contains("current method did not match"));
+        }
+
+        [Fact]
+        public void Transform_ExcludesCallStacksTheStitcherRejected()
+        {
+            var s = new Scenario();
+            AsyncProfilerCallStack stale = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                frameCodeAddrs: new[] { 700, 701 },
+                frameMethods:   new[] {  70,  71 },
+                endQpc: long.MaxValue);
+            AsyncProfilerCallStack running = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                frameCodeAddrs: new[] { 200, 201 },
+                frameMethods:   new[] {  50,  51 });
+            var sync = new[] { s.Sync(10, 50), s.Boundary(11, Wrapper(0)), s.Sync(12, 99) };
+            AsyncProfilerStitchResult result = s.Run(sync, new[] { stale, running });
+            Assert.Equal(new[] { stale }, result.StitchingState.RejectedUnterminatedCallStacks);
+
+            IReadOnlyList<AsyncProfilerCallStack> seen = null;
+            var pipeline = new AsyncProfilerCallStackTransformPipeline();
+            pipeline.AddCustomTransform(context => seen = context.Segments.ToArray());
+            pipeline.Transform(result, new[] { stale, running }, Qpc, s.Classify);
+
+            Assert.Equal(new[] { running }, seen);
+        }
+
+        [Fact]
+        public void OpenCallStackVerifiedByPhysicalStack_IsStitched()
+        {
+            var s = new Scenario();
+            AsyncProfilerCallStack seg = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                frameCodeAddrs: new[] { 200, 201 },
+                frameMethods:   new[] {  50,  51 },
+                endQpc: long.MaxValue);
+            var sync = new[] { s.Sync(10, 50), s.Boundary(11, Wrapper(0)), s.Sync(12, 99) };
+
+            AsyncProfilerStitchResult result = s.Run(sync, new[] { seg });
+
+            Assert.Equal(new[] { Scenario.CA(10), Scenario.CA(201), Scenario.CA(12) },
+                result.Frames.Select(frame => frame.CodeAddress));
+            Assert.Equal(0, result.Diagnostics.UnterminatedCallStacksRejected);
+            Assert.Empty(result.StitchingState.RejectedUnterminatedCallStacks);
+        }
+
+        [Theory]
+        [InlineData(20)]  // inner dispatcher runs another state machine
+        [InlineData(10)]  // inner dispatcher runs the resumed state machine
+        [InlineData(-1)]  // inner dispatcher's box is unresolved
+        public void V1Dispatcher_OwnedByOtherStateMachine_IsSkipped(int innerOwner)
+        {
+            var s = new Scenario();
+            AsyncProfilerCallStack seg = s.Segment(AsyncCallstackKind.StateMachineAsync,
+                frameCodeAddrs: new[] { 800, 801 },
+                frameMethods:   new[] {  10,  11 });
+            AsyncProfilerStitchSyncFrame[] Sync(int inner, int outer) => new[]
+            {
+                s.Sync(50, 90), s.V1Dispatcher(51, inner), s.Sync(52, 10), s.V1Dispatcher(53, outer), s.Sync(54, 99),
+            };
+
+            AsyncProfilerStitchResult result = s.Run(Sync(innerOwner, 10), new[] { seg });
+
+            if (innerOwner == 20)
+            {
+                // The resumed body and its own dispatcher are below the nested dispatcher, so the caller is spliced there.
+                Assert.Equal(new[] { Scenario.CA(50), Scenario.CA(51), Scenario.CA(52), Scenario.CA(801), Scenario.CA(54) },
+                    result.Frames.Select(frame => frame.CodeAddress));
+                Assert.Equal(0, result.Diagnostics.BoundariesNotFound);
+                return;
+            }
+
+            // Matching or unresolved ownership keeps the innermost-dispatcher binding.
+            Assert.Equal(s.Run(Sync(-1, -1), new[] { seg }).Frames, result.Frames);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void OpenV1CallStack_WithOnlyOtherStateMachineDispatchers_IsRejected(bool open)
+        {
+            var s = new Scenario();
+            AsyncProfilerCallStack seg = s.Segment(AsyncCallstackKind.StateMachineAsync,
+                frameCodeAddrs: new[] { 800, 801 },
+                frameMethods:   new[] {  10,  11 },
+                endQpc: open ? long.MaxValue : AsyncProfilerStackTestData.ClosedEndQpc);
+            var sync = new[] { s.Sync(50, 90), s.V1Dispatcher(51, 20), s.Sync(52, 99) };
+
+            AsyncProfilerStitchResult result = s.Run(sync, new[] { seg });
+
+            Assert.Equal(open ? 1 : 0, result.Diagnostics.UnterminatedCallStacksRejected);
+            Assert.Equal(open, !result.Frames.Any(frame => frame.CodeAddress == Scenario.CA(801)));
+            if (open)
+            {
+                Assert.Equal(new[] { Scenario.CA(50), Scenario.CA(51), Scenario.CA(52) },
+                    result.Frames.Select(frame => frame.CodeAddress));
+            }
+        }
+
+        [Theory]
+        [InlineData(-1, 90, true, true)]    // unnamed dispatcher, other work running: stale
+        [InlineData(-1, 90, false, false)]  // closed call stack is bounded by its end events
+        [InlineData(-1, 10, true, false)]   // unnamed dispatcher, resumed method on the physical stack
+        [InlineData(10, 90, true, false)]   // dispatcher names the resumed state machine
+        public void OpenV1CallStack_UnnamedDispatcher_RequiresCurrentMethodOnPhysicalStack(
+            int dispatcherOwner, int leafMethod, bool open, bool rejected)
+        {
+            // A standalone dispatcher or a shared-generic box does not name its state machine, so it can run any work.
+            var s = new Scenario();
+            AsyncProfilerCallStack seg = s.Segment(AsyncCallstackKind.StateMachineAsync,
+                frameCodeAddrs: new[] { 800, 801 },
+                frameMethods:   new[] {  10,  11 },
+                endQpc: open ? long.MaxValue : AsyncProfilerStackTestData.ClosedEndQpc);
+            var sync = new[] { s.Sync(50, leafMethod), s.V1Dispatcher(51, dispatcherOwner), s.Sync(52, 99) };
+
+            AsyncProfilerStitchResult result = s.Run(sync, new[] { seg });
+
+            Assert.Equal(rejected ? 1 : 0, result.Diagnostics.UnterminatedCallStacksRejected);
+            Assert.Equal(rejected, !result.Frames.Any(frame => frame.CodeAddress == Scenario.CA(801)));
+            if (rejected)
+            {
+                Assert.Equal(new[] { Scenario.CA(50), Scenario.CA(51), Scenario.CA(52) },
+                    result.Frames.Select(frame => frame.CodeAddress));
+            }
+        }
+
+        [Theory]
         [InlineData(false)]
         [InlineData(true)]
         public void Trace_EmitsPerSegmentHappyPathNoteOnlyWhenEnabled(bool trace)
@@ -265,6 +453,14 @@ namespace TraceEventTests
                 return new AsyncProfilerStitchSyncFrame(CA(codeAddr), MI(codeAddr));
             }
 
+            /// <summary>A V1 dispatcher frame whose box runs <paramref name="ownerMethod"/>; negative is unresolved.</summary>
+            public AsyncProfilerStitchSyncFrame V1Dispatcher(int codeAddr, int ownerMethod)
+            {
+                _classify[CA(codeAddr)] = s_v1Dispatcher;
+                return new AsyncProfilerStitchSyncFrame(CA(codeAddr), MI(codeAddr), AsyncProfilerStitchSyncFrameKind.None,
+                    MethodIndex.Invalid, ownerMethod < 0 ? MethodIndex.Invalid : MI(ownerMethod));
+            }
+
             /// <summary>
             /// Builds a call stack with leaf-to-root frames. Negative code addresses are unresolved; raw method IDs
             /// need only be supplied when their values matter to the test.
@@ -272,7 +468,7 @@ namespace TraceEventTests
             public AsyncProfilerCallStack Segment(AsyncCallstackKind kind, int[] frameCodeAddrs, int[] frameMethods,
                 AsyncProfilerCallStack.CompletionDelta[] completions = null, AsyncProfilerCallStack.CompletionDelta[] exceptionCompletions = null,
                 byte continuationIndexBase = 0, byte wrapperCount = 32, ulong[] frameMethodIds = null,
-                long[] wrapperResets = null)
+                long[] wrapperResets = null, long endQpc = AsyncProfilerStackTestData.ClosedEndQpc, int depth = 0)
             {
                 int n = frameCodeAddrs.Length;
                 var methodIds = frameMethodIds ?? new ulong[n];
@@ -293,7 +489,7 @@ namespace TraceEventTests
 
                 return AsyncProfilerStackTestData.CallStack(frames, continuationIndexBase: continuationIndexBase,
                     wrapperCount: wrapperCount, methodCompletions: completions, exceptionCompletions: exceptionCompletions,
-                    wrapperResets: wrapperResets);
+                    wrapperResets: wrapperResets, endQpc: endQpc, depth: depth);
             }
 
             public AsyncProfilerStitchResult Run(IReadOnlyList<AsyncProfilerStitchSyncFrame> sync,

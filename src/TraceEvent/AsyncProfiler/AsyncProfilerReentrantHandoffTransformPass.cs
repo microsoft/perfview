@@ -101,7 +101,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             {
                 AsyncProfilerStitchedFrame frame = frames[start + helperCount];
                 bool isRecognizedHelper =
-                    frame.SyncClassification.IsRecognized ||
+                    (frame.SyncClassification.IsRecognized && !IsExcludedHandoffHelper(frame.SyncClassification.RuntimeKind)) ||
                     context.ClassifyBoundary(frame.CodeAddress).Kind != AsyncProfilerCallStackStitchBoundaryKind.None;
                 if (!isRecognizedHelper)
                 {
@@ -113,5 +113,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             return helperCount;
         }
+
+        // The adapter is user-visible await plumbing, and a continuation GetResult was never a handoff
+        // helper before it was classified, so neither counts as handoff machinery.
+        private static bool IsExcludedHandoffHelper(AsyncProfilerRuntimeSupport.RuntimeFrameKind runtimeKind) =>
+            runtimeKind == AsyncProfilerRuntimeSupport.RuntimeFrameKind.ValueTaskSourceAsTaskAdapter ||
+            runtimeKind == AsyncProfilerRuntimeSupport.RuntimeFrameKind.V2ContinuationGetResult;
     }
 }

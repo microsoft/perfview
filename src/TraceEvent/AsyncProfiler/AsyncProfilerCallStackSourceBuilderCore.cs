@@ -111,8 +111,9 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             AsyncProfilerRuntimeSupport runtimeSupport = m_runtimeResolver.ResolveProcessSupport(processIndex);
 
             m_sampleDiagnostics.MessageLimit = m_diagnostics.RemainingMessageCapacity;
+            bool parentContextsEnabled = m_transforms.EnableParentContexts && m_index.HasDispatcherRecords;
             bool parentContextsAvailable = false;
-            if (m_transforms.EnableParentContexts && m_index.HasDispatcherRecords)
+            if (parentContextsEnabled)
             {
                 if (m_parentContextBuilder == null)
                 {
@@ -122,7 +123,9 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 parentContextsAvailable = m_parentContextBuilder.HasParentContextsToAdd(m_index, m_segments);
             }
 
-            bool collectPlacements = parentContextsAvailable || m_transforms.EnableNormalization || m_transforms.EnableInfrastructureCleanup;
+            // Parent contexts need placements even when none are available yet: a call stack the stitcher rejects
+            // can still be another active call stack's recorded parent.
+            bool collectPlacements = parentContextsEnabled || m_transforms.EnableNormalization || m_transforms.EnableInfrastructureCleanup;
 
             List<AsyncProfilerCallStackPlacement> segmentPlacements = null;
             if (collectPlacements)
@@ -153,6 +156,30 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 m_eventLog,
                 m_index,
                 m_runtimeResolver);
+
+            // Later passes read the active call stacks, so they must not see call stacks the stitcher rejected.
+            IReadOnlyList<AsyncProfilerCallStack> rejectedCallStacks = m_stitchingState.RejectedUnterminatedCallStacks;
+            if (rejectedCallStacks.Count > 0)
+            {
+                foreach (AsyncProfilerCallStack rejected in rejectedCallStacks)
+                {
+                    m_segments.Remove(rejected);
+                }
+
+                // Nothing verified remains, so use the physical stack exactly as without async data.
+                if (m_segments.Count == 0)
+                {
+                    m_sampleDiagnostics.AddTo(m_diagnostics);
+                    return false;
+                }
+
+                // A rejected call stack was stale only at sample time. When it is another active call stack's
+                // recorded parent, its history at child creation is still valid, so it can now be added as one.
+                if (!parentContextsAvailable && parentContextsEnabled)
+                {
+                    parentContextsAvailable = m_parentContextBuilder.HasParentContextsToAdd(m_index, m_segments);
+                }
+            }
 
             if (parentContextsAvailable)
             {
@@ -275,14 +302,18 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     m_syncFrameMetadata.Add(codeAddressIndex, metadata);
                 }
 
-                bool isV1DispatcherInfrastructure =
-                    method != MethodIndex.Invalid &&
-                    m_classify(codeAddressIndex).Kind == AsyncProfilerCallStackStitchBoundaryKind.V1DispatcherInfrastructure;
-                MethodIndex boxedMethod = isV1DispatcherInfrastructure
-                    ? GetBoxedStateMachineMethod(codeAddressIndex)
+                AsyncProfilerCallStackStitchBoundaryKind boundaryKind = method != MethodIndex.Invalid
+                    ? m_classify(codeAddressIndex).Kind
+                    : AsyncProfilerCallStackStitchBoundaryKind.None;
+                MethodIndex boxedMethod = boundaryKind == AsyncProfilerCallStackStitchBoundaryKind.V1DispatcherInfrastructure
+                    ? GetBoxStateMachineMethod(codeAddressIndex, isDispatcher: false)
+                    : MethodIndex.Invalid;
+                MethodIndex dispatcherMethod = boundaryKind == AsyncProfilerCallStackStitchBoundaryKind.V1Dispatcher
+                    ? GetBoxStateMachineMethod(codeAddressIndex, isDispatcher: true)
                     : MethodIndex.Invalid;
 
-                m_syncFrames.Add(new AsyncProfilerStitchSyncFrame(codeAddressIndex, method, metadata.Classification, boxedMethod));
+                m_syncFrames.Add(new AsyncProfilerStitchSyncFrame(
+                    codeAddressIndex, method, metadata.Classification, boxedMethod, dispatcherMethod));
             }
 
             return physicalRoot;
@@ -325,7 +356,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             return m_runtimeResolver.ResolveModuleSupport(module.ModuleFileIndex);
         }
 
-        private MethodIndex GetBoxedStateMachineMethod(CodeAddressIndex codeAddressIndex)
+        /// <summary>
+        /// Resolves the state-machine method carried by a V1 box frame. A code address has one boundary
+        /// classification, so execution frames and dispatcher frames can share one cache.
+        /// </summary>
+        private MethodIndex GetBoxStateMachineMethod(CodeAddressIndex codeAddressIndex, bool isDispatcher)
         {
             if (m_boxedStateMachineMethods.TryGetValue(codeAddressIndex, out MethodIndex cached))
             {
@@ -338,7 +373,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             string frameName = AsyncProfilerMethodNames.NormalizeMethodName(codeAddress.FullMethodName);
 
             MethodIndex method = MethodIndex.Invalid;
-            if (support.TryGetBoxedStateMachineTypeName(frameName, isHostModule, out string stateMachineType))
+            string stateMachineType;
+            bool hasType = isDispatcher
+                ? support.TryGetDispatcherStateMachineTypeName(frameName, isHostModule, out stateMachineType)
+                : support.TryGetBoxedStateMachineTypeName(frameName, isHostModule, out stateMachineType);
+            if (hasType)
             {
                 m_stateMachineMethodByTypeName ??= BuildStateMachineMethodByTypeName();
                 if (!m_stateMachineMethodByTypeName.TryGetValue(stateMachineType, out method))
@@ -480,14 +519,14 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return m_outputStackSource.Interner.FrameIntern("BROKEN", m_outputStackSource.Interner.ModuleIntern(string.Empty));
             }
 
-            if (frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames)
+            if (frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames)
             {
-                if (m_asyncDispatcherFrame == StackSourceFrameIndex.Invalid)
+                if (m_asyncInfrastructureFrame == StackSourceFrameIndex.Invalid)
                 {
-                    m_asyncDispatcherFrame = m_outputStackSource.Interner.FrameIntern("[Async dispatcher frames]");
+                    m_asyncInfrastructureFrame = m_outputStackSource.Interner.FrameIntern("[Async infrastructure frames]");
                 }
 
-                return m_asyncDispatcherFrame;
+                return m_asyncInfrastructureFrame;
             }
 
             if (frame.Origin != AsyncProfilerStitchedFrameOrigin.Sync && frame.Segment != null)
@@ -844,7 +883,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         private Dictionary<string, MethodIndex> m_stateMachineMethodByTypeName;
         private Dictionary<CodeAddressIndex, StackSourceFrameIndex> m_logicalSyncFrameByCodeAddress;
         private Dictionary<CallStackSourceFrameIdentity, StackSourceFrameIndex> m_frameByIdentity;
-        private StackSourceFrameIndex m_asyncDispatcherFrame = StackSourceFrameIndex.Invalid;
+        private StackSourceFrameIndex m_asyncInfrastructureFrame = StackSourceFrameIndex.Invalid;
         private StackSourceFrameIndex m_asyncContextTransitionFrame = StackSourceFrameIndex.Invalid;
         private Func<TraceEvent, TraceThread, StackSourceCallStackIndex> m_rootFactory;
 

@@ -63,7 +63,7 @@ namespace TraceEventTests
                 {
                     Assert.Equal(completionEvents ? 1 : 0, context.Segments[0].GetCompletedFrameCount(context.TimestampQpc));
                     AsyncProfilerStitchedFrame marker = Assert.Single(context.Frames.Where(frame =>
-                        frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames));
+                        frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames));
                     Assert.Equal(context.Frames[1], marker);
                     Assert.Contains("AsyncThreadContext.Acquire", context.TraceLog.CodeAddresses[marker.CodeAddress].FullMethodName);
                     Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
@@ -223,7 +223,7 @@ namespace TraceEventTests
             {
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, context.Frames[0].Origin);
                 Assert.Equal(AsyncProfilerStitchedFramePresentation.Native, context.Frames[0].Presentation);
-                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, context.Frames[1].Presentation);
+                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, context.Frames[1].Presentation);
                 AsyncProfilerStitchedFrame target = Assert.Single(context.Frames.Where(frame =>
                     frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget));
                 Assert.Same(context.Segments[0], target.Context);
@@ -344,7 +344,7 @@ namespace TraceEventTests
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, context.Frames[0].Origin);
                 Assert.Equal(AsyncProfilerStitchedFramePresentation.Native, context.Frames[0].Presentation);
                 AsyncProfilerStitchedFrame marker = Assert.Single(context.Frames.Where(f =>
-                    f.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames));
+                    f.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames));
                 Assert.Equal(context.Frames[1], marker);
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
                 Assert.Same(context.Frames[0].Context, marker.Context);
@@ -808,7 +808,7 @@ namespace TraceEventTests
                 AssertTransformContext = context =>
                 {
                     AsyncProfilerStitchedFrame[] markers = context.Frames.Where(frame =>
-                        frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames).ToArray();
+                        frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames).ToArray();
                     Assert.Equal(2, markers.Length);
                     Assert.NotSame(markers[0].Context, markers[1].Context);
                 },

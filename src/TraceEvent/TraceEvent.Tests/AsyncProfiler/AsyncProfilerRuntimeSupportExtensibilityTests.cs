@@ -195,7 +195,7 @@ namespace TraceEventTests
             {
                 Sync(1, RuntimeFrameKind.V1BuilderAwaitRegistration),
                 Sync(2, RuntimeFrameKind.V1AwaiterRegistration)
-                    .WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames),
+                    .WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames),
                 Sync(3, AsyncProfilerStitchSyncFrameKind.V1MethodHelper),
                 Sync(4, RuntimeFrameKind.V1BuilderAwaitRegistration),
                 Sync(5, RuntimeFrameKind.V1BuilderAwaitRegistration),
@@ -211,18 +211,46 @@ namespace TraceEventTests
 
             Assert.Equal(new[] { 1, 2, 3, 4 }, frames.Select(frame => (int)frame.CodeAddress));
             Assert.Equal(protectedSpan, frames.Skip(1).Take(2));
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[0].Presentation);
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frames[3].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[0].Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[3].Presentation);
             Assert.Equal(3, context.Diagnostics.AsyncInfrastructureFramesCollapsed);
             pipeline.ApplyInPlace(context);
             Assert.Equal(protectedSpan, frames.Skip(1).Take(2));
             Assert.Equal(3, context.Diagnostics.AsyncInfrastructureFramesCollapsed);
         }
 
+        [Fact]
+        public void RejectedRegistration_RemainsProtectedAfterLeafwardGroupingChangesIndices()
+        {
+            var frames = new List<AsyncProfilerStitchedFrame>
+            {
+                Sync(1, RuntimeFrameKind.V1BuilderAwaitRegistration),
+                Sync(2, RuntimeFrameKind.V1BuilderAwaitRegistration),
+                Sync(3, RuntimeFrameKind.V1AwaiterRegistration)
+                    .WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames),
+                Sync(4, AsyncProfilerStitchSyncFrameKind.V1MethodHelper),
+            };
+            AsyncProfilerStitchedFrame[] protectedSpan = frames.Skip(2).Take(2).ToArray();
+            var context = Context(frames, new RejectingLayoutSupport());
+            var pipeline = new AsyncProfilerCallStackTransformPipeline
+            {
+                EnableNormalization = false,
+                EnableInfrastructureCleanup = true,
+            };
+
+            pipeline.ApplyInPlace(context);
+
+            Assert.Equal(new[] { 1, 3, 4 }, frames.Select(frame => (int)frame.CodeAddress));
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frames[0].Presentation);
+            Assert.Equal(protectedSpan, frames.Skip(1));
+            pipeline.ApplyInPlace(context);
+            Assert.Equal(protectedSpan, frames.Skip(1));
+        }
+
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
-        public void OptionalCleanup_MergesOnlyMatchingRuntimeSupport(bool sameSupport)
+        public void OptionalCleanup_MergesAdjacentMarkersAcrossRuntimeSupports(bool sameSupport)
         {
             var first = new AsyncProfilerExtendedRuntimeLayoutSupport();
             AsyncProfilerRuntimeSupport second = sameSupport ? first : AsyncProfilerRuntimeSupport.Common;
@@ -241,9 +269,9 @@ namespace TraceEventTests
                 EnableInfrastructureCleanup = true,
             }.ApplyInPlace(context);
 
-            Assert.Equal(sameSupport ? new[] { 1 } : new[] { 1, 2 }, frames.Select(frame => (int)frame.CodeAddress));
+            Assert.Equal(new[] { 1 }, frames.Select(frame => (int)frame.CodeAddress));
             Assert.All(frames, frame =>
-                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, frame.Presentation));
+                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, frame.Presentation));
             Assert.Equal(2, context.Diagnostics.AsyncInfrastructureFramesCollapsed);
         }
 

@@ -12,7 +12,7 @@ using static Microsoft.Diagnostics.Tracing.Computers.AsyncProfilerCallStackTrans
 namespace Microsoft.Diagnostics.Tracing.Computers
 {
     /// <summary>
-    /// Groups verified async runtime helpers as <c>[Async dispatcher frames]</c> or removes them.
+    /// Groups verified async runtime helpers as <c>[Async infrastructure frames]</c> or removes them.
     /// Leaves unrelated frames and helper sequences that cannot be verified unchanged.
     /// </summary>
     /// <remarks>
@@ -23,6 +23,9 @@ namespace Microsoft.Diagnostics.Tracing.Computers
     {
         public void Apply(AsyncProfilerCallStackTransformState context)
         {
+            CollapseV2AwaitResultHelpers(context);
+            CollapseV2CompletedDispatchHandoffs(context);
+
             // Handle complete dispatch and resumption sequences before individual helpers.
             // Later edits stay within [cleanupStart, cleanupEnd), using the current list indices.
             CollapseProfilerDispatchSpan(context);
@@ -32,9 +35,237 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             List<(int Start, int End)> rejectedSpans = CollapseCompletionSequences(context, cleanupStart, ref cleanupEnd);
             GroupInfrastructureFrames(context, cleanupStart, cleanupEnd, rejectedSpans);
+
+            // Runs last so that a verified resumption bridge or completion sequence keeps its own presentation.
+            CollapseV2CompletedTaskContinuationHops(context);
         }
 
         #region private
+
+        /// <summary>
+        /// Folds continuation-result plumbing into the marker for a V2 call stack's first dispatch, whose wrapper-zero
+        /// slot is the runtime's own continuation (no captured method). That continuation's work is reading the awaited
+        /// source's result: one or both continuation <c>GetResult</c> overloads, then any <c>TaskAwaiter</c> result checks.
+        /// The awaited source's own frames and any throw/exception-handling frames stay visible.
+        /// </summary>
+        private static void CollapseV2AwaitResultHelpers(AsyncProfilerCallStackTransformState context)
+        {
+            List<AsyncProfilerStitchedFrame> frames = context.Frames;
+            for (int markerIndex = frames.Count - 1; markerIndex > 0; markerIndex--)
+            {
+                if (!IsInitialV2DispatchMarker(frames, markerIndex))
+                {
+                    continue;
+                }
+
+                AsyncProfilerCallStack segment = frames[markerIndex].Context;
+                if (!IsOwnedV2AwaitResultHelper(context, frames[markerIndex - 1], segment) ||
+                    frames[markerIndex - 1].SyncClassification.RuntimeKind !=
+                        AsyncProfilerRuntimeSupport.RuntimeFrameKind.V2ContinuationGetResult)
+                {
+                    continue;
+                }
+
+                int start = markerIndex - 1;
+                while (start > 0 && IsOwnedV2AwaitResultHelper(context, frames[start - 1], segment))
+                {
+                    start--;
+                }
+
+                // The helpers and the marker must share one runtime owner; otherwise leave the stack unchanged.
+                if (!HasSameMachineryOwner(context, start, markerIndex - start + 1))
+                {
+                    continue;
+                }
+
+                int helperCount = markerIndex - start;
+                CollapseMachinerySpan(frames, start, helperCount + 1);
+                context.Diagnostics.AsyncInfrastructureFramesCollapsed += helperCount;
+                markerIndex = start;
+            }
+        }
+
+        /// <summary>
+        /// Folds the dispatch frames of V2 tasks that completed before running a V2 call stack's continuation into that
+        /// call stack's rootmost marker. The runtime ends a task's call stack before its TrySetResult, TrySetException
+        /// or TrySetCanceled runs the continuations, so these frames belong to no call stack and only the exact layout
+        /// identifies them. Repeats while another completed task's dispatch follows; the scheduler entry stays visible.
+        /// A sample taken in a dispatch that has no call stack (for example, exception routing in a faulted task's
+        /// continuations) anchors on that dispatch's own raw pair instead, which the dispatch-span cleanup groups later.
+        /// </summary>
+        private static void CollapseV2CompletedDispatchHandoffs(AsyncProfilerCallStackTransformState context)
+        {
+            List<AsyncProfilerStitchedFrame> frames = context.Frames;
+            for (int anchor = 0; anchor + 1 < frames.Count; anchor++)
+            {
+                if (!IsV2CallStackMarker(frames[anchor]) && !IsUnownedV2DispatchPairEnd(context, anchor))
+                {
+                    continue;
+                }
+
+                int start = anchor + 1;
+                while (true)
+                {
+                    AsyncProfilerRuntimeSequenceMatch handoff =
+                        context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.V2CompletedDispatchHandoff, start, frames.Count);
+                    if (!handoff.IsMatch ||
+                        frames[start].Context != null ||
+                        !HasSameMachineryOwner(context, start, handoff.Length) ||
+                        !HasSameRuntimeOwner(context, frames[anchor], frames[start]))
+                    {
+                        break;
+                    }
+
+                    frames.RemoveRange(start, handoff.Length);
+                    context.Diagnostics.AsyncInfrastructureFramesCollapsed += handoff.Length;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Folds the continuation hop of a completed task that resumed a V2 call stack directly from its completer
+        /// (RunContinuations plus an optional TrySetResult, TrySetException or TrySetCanceled step, and FinishStageTwo
+        /// for faulted or canceled tasks). The completer, such as a timer callback, stays visible. Next to the call
+        /// stack's rootmost marker the hop is removed into the marker; next to a logical V2 frame it becomes one marker.
+        /// Like the dispatch handoff, the hop runs after the call stack ended, so its frames belong to no call stack.
+        /// </summary>
+        private static void CollapseV2CompletedTaskContinuationHops(AsyncProfilerCallStackTransformState context)
+        {
+            List<AsyncProfilerStitchedFrame> frames = context.Frames;
+            for (int anchor = 0; anchor + 1 < frames.Count; anchor++)
+            {
+                bool marker = IsV2CallStackMarker(frames[anchor]);
+                if (!marker && !IsLogicalV2Frame(frames[anchor]))
+                {
+                    continue;
+                }
+
+                int start = anchor + 1;
+                AsyncProfilerRuntimeSequenceMatch hop =
+                    context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.V2CompletedTaskContinuationHop, start, frames.Count);
+                // The completer must be resolved runtime code with the hop's owner; an application, foreign or
+                // unresolved completer leaves the stack unchanged. A TaskCompletionSource completion chain belongs to
+                // the resumption-bridge policy, which keeps a rejected chain whole.
+                int completer = start + hop.Length;
+                if (!hop.IsMatch ||
+                    completer >= frames.Count ||
+                    frames[start].Context != null ||
+                    frames[completer].Method == MethodIndex.Invalid ||
+                    !HasSameMachineryOwner(context, start, hop.Length + 1) ||
+                    (marker && !HasSameRuntimeOwner(context, frames[anchor], frames[start])) ||
+                    context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.TaskCompletionChain, start, frames.Count).Length != 0)
+                {
+                    continue;
+                }
+
+                if (marker)
+                {
+                    frames.RemoveRange(start, hop.Length);
+                    context.Diagnostics.AsyncInfrastructureFramesCollapsed += hop.Length;
+                }
+                else
+                {
+                    CollapseMachinerySpan(frames, start, hop.Length);
+                    context.Diagnostics.AsyncInfrastructureFramesCollapsed += hop.Length;
+                    anchor = start;
+                }
+            }
+        }
+
+        private static bool IsLogicalV2Frame(AsyncProfilerStitchedFrame frame) =>
+            (frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncCaller ||
+             frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncCurrent ||
+             frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget) &&
+            frame.ContextKind == AsyncProfilerStitchedFrameContextKind.Active &&
+            frame.Context != null &&
+            frame.Context.Frames.Kind == AsyncCallstackKind.RuntimeAsync;
+
+        /// <summary>
+        /// Checks that <paramref name="index"/> ends a raw, verified V2 dispatch pair that belongs to no call stack.
+        /// </summary>
+        private static bool IsUnownedV2DispatchPairEnd(AsyncProfilerCallStackTransformState context, int index)
+        {
+            if (index < 1)
+            {
+                return false;
+            }
+
+            AsyncProfilerStitchedFrame instrumented = context.Frames[index - 1];
+            AsyncProfilerStitchedFrame dispatch = context.Frames[index];
+            return IsUnownedRawFrame(instrumented) &&
+                IsUnownedRawFrame(dispatch) &&
+                context.IsV2DispatchPair(instrumented.CodeAddress, dispatch.CodeAddress);
+        }
+
+        private static bool IsUnownedRawFrame(AsyncProfilerStitchedFrame frame) =>
+            frame.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
+            frame.Presentation == AsyncProfilerStitchedFramePresentation.Native &&
+            frame.Context == null;
+
+        private static bool IsV2CallStackMarker(AsyncProfilerStitchedFrame frame) =>
+            frame.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
+            frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames &&
+            frame.ContextKind == AsyncProfilerStitchedFrameContextKind.Active &&
+            frame.Context.Frames.Kind == AsyncCallstackKind.RuntimeAsync;
+
+        /// <summary>Checks that two physical frames belong to the same runtime support and, with trace metadata, owner.</summary>
+        private static bool HasSameRuntimeOwner(AsyncProfilerCallStackTransformState context,
+            AsyncProfilerStitchedFrame first, AsyncProfilerStitchedFrame second)
+        {
+            if (!ReferenceEquals(context.GetRuntimeSupport(first.CodeAddress), context.GetRuntimeSupport(second.CodeAddress)))
+            {
+                return false;
+            }
+
+            if (context.TraceLog == null)
+            {
+                return true;
+            }
+
+            ModuleFileIndex owner = context.GetHostModuleOwner(first.CodeAddress);
+            return owner != ModuleFileIndex.Invalid && owner == context.GetHostModuleOwner(second.CodeAddress);
+        }
+
+        /// <summary>
+        /// Recognizes the marker the stitcher emits for a V2 call stack's first dispatch: slot zero is the runtime's
+        /// uncaptured continuation, and no async frame of the same call stack follows rootward.
+        /// </summary>
+        private static bool IsInitialV2DispatchMarker(List<AsyncProfilerStitchedFrame> frames, int index)
+        {
+            AsyncProfilerStitchedFrame marker = frames[index];
+            AsyncProfilerCallStack segment = marker.Context;
+            if (marker.Origin != AsyncProfilerStitchedFrameOrigin.Sync ||
+                marker.Presentation != AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames ||
+                marker.ContextKind != AsyncProfilerStitchedFrameContextKind.Active ||
+                segment == null || segment.Frames.Kind != AsyncCallstackKind.RuntimeAsync ||
+                segment.Frames.FrameCount == 0 ||
+                segment.Frames.InstructionPointerAt(0) != 0 ||
+                segment.Frames.CodeAddressAt(0) != CodeAddressIndex.Invalid)
+            {
+                return false;
+            }
+
+            // A known dispatch target or async caller of this call stack would mean a later slot is being dispatched.
+            return index + 1 == frames.Count || !ReferenceEquals(frames[index + 1].Context, segment);
+        }
+
+        private static bool IsOwnedV2AwaitResultHelper(AsyncProfilerCallStackTransformState context,
+            AsyncProfilerStitchedFrame frame, AsyncProfilerCallStack segment)
+        {
+            if (frame.Origin != AsyncProfilerStitchedFrameOrigin.Sync ||
+                frame.Presentation != AsyncProfilerStitchedFramePresentation.Native ||
+                frame.ContextKind != AsyncProfilerStitchedFrameContextKind.Active ||
+                !ReferenceEquals(frame.Context, segment) ||
+                frame.CodeAddress == CodeAddressIndex.Invalid ||
+                frame.Method == MethodIndex.Invalid)
+            {
+                return false;
+            }
+
+            AsyncProfilerRuntimeSupport.RuntimeFrameKind runtimeKind = frame.SyncClassification.RuntimeKind;
+            return runtimeKind == AsyncProfilerRuntimeSupport.RuntimeFrameKind.V2ContinuationGetResult ||
+                runtimeKind == AsyncProfilerRuntimeSupport.RuntimeFrameKind.V2AwaiterResultCheck;
+        }
 
         /// <summary>
         /// Scans leaf-to-root, collapsing verified task-completion chains and pairs. Rejected sequences are kept
@@ -154,6 +385,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             int rejectedIndex = (rejectedSpans?.Count ?? 0) - 1;
             int mergeEnd = cleanupEnd;
             int faultSpanStart = -1;
+            List<(int Start, int End)> rejectedDuringGrouping = null;
             for (int i = cleanupEnd - 1; i >= cleanupStart; i--)
             {
                 bool isInRejectedSpan = rejectedIndex >= 0 && i < rejectedSpans[rejectedIndex].End;
@@ -171,12 +403,13 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     continue;
                 }
 
-                bool isDispatcherMarker = frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames;
+                bool isDispatcherMarker = frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames;
                 AsyncProfilerCallStackStitchBoundaryKind boundaryKind = context.ClassifyBoundary(frame.CodeAddress).Kind;
                 int minimumStart = GetMinimumStart(cleanupStart, rejectedSpans, rejectedIndex);
                 int boundedStart = FindBoundedAsyncInfrastructureStart(context, i, out int rejectedStart, minimumStart);
                 if (rejectedStart >= 0)
                 {
+                    AddRejectedSpan(ref rejectedDuringGrouping, rejectedStart, i + 1);
                     mergeEnd = rejectedStart;
                     i = rejectedStart;
                     continue;
@@ -184,16 +417,19 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
                 bool canGroupFrame =
                     isDispatcherMarker || boundedStart < i ||
-                    context.GetRuntimeSupport(frame.CodeAddress).IsOptionalInfrastructureFrame(frame, boundaryKind);
+                    context.GetRuntimeSupport(frame.CodeAddress).IsOptionalInfrastructureFrame(frame, boundaryKind) ||
+                    IsVerifiedValueTaskSourceAsTaskAdapter(context, i) ||
+                    IsFaultedContinuationStepInFaultSpan(context, i, faultSpanStart, minimumStart, mergeEnd);
                 if (!canGroupFrame)
                 {
                     continue;
                 }
 
-                // Merge the following marker only when it belongs to the same call stack and runtime.
+                // Join the following marker here only for the same call stack and runtime, so fault-span tracking stays
+                // accurate. MergeAdjacentMarkers later joins any remaining adjacent markers across owners.
                 bool canMergeWithFollowingMarker =
                     i + 1 < mergeEnd &&
-                    frames[i + 1].Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames &&
+                    frames[i + 1].Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames &&
                     HasSameMachineryOwner(context, i, 2);
                 int trailingFrameCount = canMergeWithFollowingMarker ? 2 : 1;
                 bool isFaultEntry =
@@ -219,6 +455,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     spanStart = FindProfilerDispatchSpanStart(context, i, frame, out rejectedStart, minimumStart);
                     if (rejectedStart >= 0)
                     {
+                        AddRejectedSpan(ref rejectedDuringGrouping, rejectedStart, i + 1);
                         mergeEnd = rejectedStart;
                         i = rejectedStart;
                         continue;
@@ -231,12 +468,102 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     frames[spanStart].SyncFrameKind == AsyncProfilerStitchSyncFrameKind.FaultHandling;
                 faultSpanStart = isFaultSpan ? spanStart : -1;
                 int removed = CollapseMachinerySpan(frames, spanStart, precedingHelperCount + trailingFrameCount);
+                ShiftRejectedSpans(rejectedSpans, spanStart, removed);
+                ShiftRejectedSpans(rejectedDuringGrouping, spanStart, removed);
                 cleanupEnd -= removed;
                 mergeEnd -= removed;
                 context.Diagnostics.AsyncInfrastructureFramesCollapsed += precedingHelperCount + (isDispatcherMarker ? 0 : 1);
                 context.Diagnostics.ProfilerEnvelopeFramesCollapsed += precedingHelperCount;
                 i = spanStart;
             }
+
+            GroupAdaptersAdjacentToNewMarkers(context, cleanupStart, cleanupEnd, rejectedSpans, rejectedDuringGrouping);
+            MergeAdjacentMarkers(frames, cleanupStart, cleanupEnd, rejectedSpans, rejectedDuringGrouping);
+        }
+
+        /// <summary>
+        /// Retries adapters whose leafward neighbor became a marker after the root-to-leaf scan visited them.
+        /// Converts only adapters inside [cleanupStart, cleanupEnd) and outside protected spans; conversion
+        /// replaces the frame in place, so indices and bounds stay valid.
+        /// </summary>
+        private static void GroupAdaptersAdjacentToNewMarkers(AsyncProfilerCallStackTransformState context,
+            int cleanupStart, int cleanupEnd,
+            List<(int Start, int End)> rejectedSpans, List<(int Start, int End)> rejectedDuringGrouping)
+        {
+            List<AsyncProfilerStitchedFrame> frames = context.Frames;
+            for (int i = Math.Max(1, cleanupStart); i < cleanupEnd; i++)
+            {
+                if (frames[i].Presentation == AsyncProfilerStitchedFramePresentation.Native &&
+                    frames[i].SyncClassification.RuntimeKind == AsyncProfilerRuntimeSupport.RuntimeFrameKind.ValueTaskSourceAsTaskAdapter &&
+                    !IsProtected(i - 1, rejectedSpans, rejectedDuringGrouping) &&
+                    !IsProtected(i, rejectedSpans, rejectedDuringGrouping) &&
+                    IsVerifiedValueTaskSourceAsTaskAdapter(context, i))
+                {
+                    CollapseMachinerySpan(frames, i, 1);
+                    context.Diagnostics.AsyncInfrastructureFramesCollapsed++;
+                }
+            }
+        }
+
+        private static void ShiftRejectedSpans(List<(int Start, int End)> spans, int editStart, int removed)
+        {
+            if (spans == null || removed == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < spans.Count; i++)
+            {
+                if (spans[i].Start > editStart)
+                {
+                    spans[i] = (spans[i].Start - removed, spans[i].End - removed);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Merges directly adjacent markers, keeping the leafward marker's identity. The removed rootward marker must
+        /// lie inside [cleanupStart, cleanupEnd); the kept marker may be the edge marker left by a verified prefix
+        /// collapse at cleanupStart - 1. Protected spans are never merged.
+        /// </summary>
+        private static void MergeAdjacentMarkers(List<AsyncProfilerStitchedFrame> frames,
+            int cleanupStart, int cleanupEnd,
+            List<(int Start, int End)> rejectedSpans, List<(int Start, int End)> rejectedDuringGrouping)
+        {
+            // Removing rootward entries in reverse order keeps protected indices valid for the remaining scan.
+            for (int removed = cleanupEnd - 1; removed >= Math.Max(1, cleanupStart); removed--)
+            {
+                int kept = removed - 1;
+                if (frames[kept].Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames &&
+                    frames[removed].Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames &&
+                    !IsProtected(kept, rejectedSpans, rejectedDuringGrouping) &&
+                    !IsProtected(removed, rejectedSpans, rejectedDuringGrouping))
+                {
+                    frames.RemoveAt(removed);
+                }
+            }
+        }
+
+        private static bool IsProtected(int index, List<(int Start, int End)> rejectedSpans,
+            List<(int Start, int End)> rejectedDuringGrouping) =>
+            IsInSpan(index, rejectedSpans) || IsInSpan(index, rejectedDuringGrouping);
+
+        private static bool IsInSpan(int index, List<(int Start, int End)> spans)
+        {
+            if (spans == null)
+            {
+                return false;
+            }
+
+            foreach ((int start, int end) in spans)
+            {
+                if (index >= start && index < end)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         /// <summary>
@@ -381,7 +708,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     return;
                 }
 
-                bool isDispatcherMarker = dispatcher.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames;
+                bool isDispatcherMarker = dispatcher.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames;
                 if (isDispatcherMarker)
                 {
                     bool hasVerifiedMarker =
@@ -490,6 +817,73 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         }
 
         /// <summary>
+        /// Checks that a TrySetException or TrySetCanceled step at <paramref name="index"/> only hands a faulted V1 task to
+        /// its continuations: RunContinuations is leafward, and the rootward neighbor is the marker of a fault span started
+        /// by the builder's SetException. All three frames must share the call stack and runtime owner.
+        /// </summary>
+        private static bool IsFaultedContinuationStepInFaultSpan(AsyncProfilerCallStackTransformState context, int index,
+            int faultSpanStart, int minimumStart, int mergeEnd)
+        {
+            List<AsyncProfilerStitchedFrame> frames = context.Frames;
+            AsyncProfilerStitchedFrame step = frames[index];
+            bool isNativeStepInFaultSpan =
+                context.TraceLog != null &&
+                index + 1 == faultSpanStart && index + 1 < mergeEnd && index - 1 >= minimumStart &&
+                step.Presentation == AsyncProfilerStitchedFramePresentation.Native &&
+                step.Method != MethodIndex.Invalid &&
+                frames[index - 1].Presentation == AsyncProfilerStitchedFramePresentation.Native &&
+                frames[index + 1].Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames;
+
+            return isNativeStepInFaultSpan &&
+                context.GetRuntimeSupport(step.CodeAddress).IsFaultedTaskContinuationStep(context, index) &&
+                HasSameMachineryOwner(context, index - 1, 3);
+        }
+
+        private static bool IsVerifiedValueTaskSourceAsTaskAdapter(
+            AsyncProfilerCallStackTransformState context, int index)
+        {
+            List<AsyncProfilerStitchedFrame> frames = context.Frames;
+            AsyncProfilerStitchedFrame adapter = frames[index];
+            bool isOwnedActiveAdapter =
+                context.TraceLog != null &&
+                adapter.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
+                adapter.Presentation == AsyncProfilerStitchedFramePresentation.Native &&
+                adapter.SyncClassification.RuntimeKind == AsyncProfilerRuntimeSupport.RuntimeFrameKind.ValueTaskSourceAsTaskAdapter &&
+                adapter.CodeAddress != CodeAddressIndex.Invalid &&
+                adapter.Method != MethodIndex.Invalid &&
+                adapter.Context != null &&
+                adapter.ContextKind == AsyncProfilerStitchedFrameContextKind.Active &&
+                context.GetHostModuleOwner(adapter.CodeAddress) != ModuleFileIndex.Invalid;
+            if (!isOwnedActiveAdapter || index + 1 >= frames.Count)
+            {
+                return false;
+            }
+
+            bool hasLeafwardV1Frame = index > 0 && IsActiveV1LogicalFrame(frames[index - 1]);
+            bool hasRootwardV1Frame = IsActiveV1LogicalFrame(frames[index + 1]);
+            bool hasV1Producer =
+                hasLeafwardV1Frame && ReferenceEquals(adapter.Context, frames[index - 1].Context);
+            bool hasAdjacentInfrastructure =
+                index > 0 &&
+                frames[index - 1].Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames &&
+                HasSameMachineryOwner(context, index - 1, 2);
+            bool belongsToRootwardV1Frame =
+                hasRootwardV1Frame && ReferenceEquals(adapter.Context, frames[index + 1].Context);
+            bool isBoundedByV1Frames = hasLeafwardV1Frame && hasRootwardV1Frame;
+            return (hasV1Producer || belongsToRootwardV1Frame) &&
+                (isBoundedByV1Frames || hasAdjacentInfrastructure);
+        }
+
+        private static bool IsActiveV1LogicalFrame(AsyncProfilerStitchedFrame frame) =>
+            frame.Context != null &&
+            frame.Context.Frames.Kind == AsyncCallstackKind.StateMachineAsync &&
+            frame.ContextKind == AsyncProfilerStitchedFrameContextKind.Active &&
+            (frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncCurrent ||
+             frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncCaller ||
+             frame.Origin == AsyncProfilerStitchedFrameOrigin.V1CompletedBody ||
+             frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget);
+
+        /// <summary>
         /// Finds a complete helper sequence ending at the entry frame, without crossing minimumStart.
         /// Returns the entry index when no sequence matches and reports rejected candidates separately.
         /// </summary>
@@ -498,12 +892,10 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         {
             rejectedStart = -1;
             AsyncProfilerStitchedFrame entry = context.Frames[entryIndex];
-            bool hasPhysicalEntry =
+            bool hasResolvedActiveEntry =
                 context.TraceLog != null && entry.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
                 entry.CodeAddress != CodeAddressIndex.Invalid &&
-                entry.Presentation == AsyncProfilerStitchedFramePresentation.Native;
-            bool hasResolvedActiveEntry =
-                hasPhysicalEntry && entry.Context != null &&
+                entry.Context != null &&
                 entry.ContextKind == AsyncProfilerStitchedFrameContextKind.Active &&
                 entry.Method != MethodIndex.Invalid;
             if (!hasResolvedActiveEntry)
@@ -599,7 +991,15 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             }
 
             List<AsyncProfilerStitchedFrame> frames = context.Frames;
-            int targetIndex = FindActiveLogicalTarget(frames, out bool hasProfilerEntryCandidate);
+            int targetIndex = FindActiveLogicalTarget(frames, out bool hasProfilerEntryCandidate, out int rootmostEntryCandidate);
+            if (targetIndex == frames.Count)
+            {
+                // No active logical frame, e.g. a whole-stack sync fallback. Nothing can be grouped into a prefix, so
+                // protect only the frames leafward of and including the rootmost profiler entry candidate. Rootward
+                // frames get the same guarded cleanup as a stack without an entry candidate.
+                return hasProfilerEntryCandidate ? rootmostEntryCandidate + 1 : 0;
+            }
+
             int registrationEntry = FindV1AwaitRegistrationEntry(context, targetIndex);
             int completionEntry = FindV1CompletionEntry(context, targetIndex);
             bool hasOnlyCompletionEntry = !hasProfilerEntryCandidate && registrationEntry < 0 && completionEntry >= 0;
@@ -635,12 +1035,17 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 }
             }
 
-            if (!HasOnlyTargetOwnedPrefix(context, targetIndex, entryIndex, needsDispatcher))
+            // A completion-only entry is self-contained: the completed body returns through its own task completion,
+            // so only that span must belong to the target. Unowned leafward frames (for example a continuation that
+            // the completion ran inline) stay untouched here and get the guarded cleanup of later passes.
+            bool isCompletionOnlyEntry = hasOnlyCompletionEntry && entryIndex == completionEntry;
+            int ownedPrefixStart = isCompletionOnlyEntry ? entryIndex : 0;
+            if (!HasOnlyTargetOwnedPrefix(context, ownedPrefixStart, targetIndex, entryIndex, needsDispatcher))
             {
                 return targetIndex;
             }
 
-            int spanStart = FindProfilerDispatchSpanStart(context, entryIndex, frames[entryIndex], out int rejectedStart);
+            int spanStart = FindProfilerDispatchSpanStart(context, entryIndex, frames[entryIndex], out int rejectedStart, ownedPrefixStart);
             if (rejectedStart >= 0)
             {
                 return targetIndex;
@@ -658,10 +1063,13 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// <summary>
         /// Finds the first active logical frame and notes whether any profiler entry frame precedes it.
         /// </summary>
+        /// <param name="rootmostEntryCandidate">The rootmost entry candidate before the target, or -1.</param>
         /// <returns>The target index, or the frame count if no active logical frame exists.</returns>
-        private static int FindActiveLogicalTarget(List<AsyncProfilerStitchedFrame> frames, out bool hasProfilerEntryCandidate)
+        private static int FindActiveLogicalTarget(List<AsyncProfilerStitchedFrame> frames, out bool hasProfilerEntryCandidate,
+            out int rootmostEntryCandidate)
         {
             hasProfilerEntryCandidate = false;
+            rootmostEntryCandidate = -1;
             for (int i = 0; i < frames.Count; i++)
             {
                 AsyncProfilerStitchedFrame frame = frames[i];
@@ -676,10 +1084,16 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     return i;
                 }
 
-                hasProfilerEntryCandidate |= frame.SyncFrameKind == AsyncProfilerStitchSyncFrameKind.ProfilerEntry;
                 // A leading CreateDispatcher has individual-helper cleanup. Only a later
                 // setup frame can justify grouping the callees before it.
-                hasProfilerEntryCandidate |= i > 0 && frame.SyncFrameKind == AsyncProfilerStitchSyncFrameKind.V1DispatchSetup;
+                bool isEntryCandidate =
+                    frame.SyncFrameKind == AsyncProfilerStitchSyncFrameKind.ProfilerEntry ||
+                    (i > 0 && frame.SyncFrameKind == AsyncProfilerStitchSyncFrameKind.V1DispatchSetup);
+                if (isEntryCandidate)
+                {
+                    hasProfilerEntryCandidate = true;
+                    rootmostEntryCandidate = i;
+                }
             }
 
             return frames.Count;
@@ -725,11 +1139,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         }
 
         /// <summary>
-        /// Checks that every prefix frame belongs to the target call stack.
+        /// Checks that every prefix frame in [prefixStart, targetIndex) belongs to the target call stack.
         /// A pending V1 target also needs exactly one dispatcher at or after the entry.
         /// </summary>
         private static bool HasOnlyTargetOwnedPrefix(
             AsyncProfilerCallStackTransformState context,
+            int prefixStart,
             int targetIndex,
             int entryIndex,
             bool needsDispatcher)
@@ -737,7 +1152,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             List<AsyncProfilerStitchedFrame> frames = context.Frames;
             AsyncProfilerCallStack targetContext = frames[targetIndex].Context;
             int dispatcherCount = 0;
-            for (int i = 0; i < targetIndex; i++)
+            for (int i = prefixStart; i < targetIndex; i++)
             {
                 AsyncProfilerStitchedFrame frame = frames[i];
                 bool belongsToTargetCallStack =
@@ -819,16 +1234,23 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// <returns>The first matching helper index, or -1 if the entry cannot be verified.</returns>
         private static int FindV1CompletionEntry(AsyncProfilerCallStackTransformState context, int targetIndex)
         {
-            bool hasCompletionPrefix = targetIndex >= 3 && targetIndex != context.Frames.Count;
+            bool hasCompletionPrefix = targetIndex >= 2 && targetIndex != context.Frames.Count;
             if (!hasCompletionPrefix)
             {
                 return -1;
+            }
+
+            int emitterIndex = FindV1MethodCompletionEmitter(context, targetIndex);
+            if (emitterIndex >= 0)
+            {
+                return emitterIndex + 1;
             }
 
             bool hasCompletingBody =
                 context.Frames[targetIndex].Origin == AsyncProfilerStitchedFrameOrigin.V1CompletedBody &&
                 IsSyncFrameKind(context.Frames[targetIndex - 1], AsyncProfilerStitchSyncFrameKind.V1MethodCompletion);
             bool hasVerifiedCompletion =
+                targetIndex >= 3 &&
                 hasCompletingBody &&
                 context.HasVerifiedV1CompletionAnchor(context.Frames[targetIndex].Context, context.Frames[targetIndex - 1].CodeAddress);
             if (!hasVerifiedCompletion)
@@ -861,6 +1283,39 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             return -1;
         }
+
+        /// <summary>
+        /// Finds the profiler's method-completion emitter when setting a finishing V1 method's result emits the
+        /// completion event before any continuations run. Builder result frames may sit between it and the body.
+        /// </summary>
+        /// <returns>The emitter index, or -1 if the completion cannot be verified.</returns>
+        private static int FindV1MethodCompletionEmitter(AsyncProfilerCallStackTransformState context, int targetIndex)
+        {
+            List<AsyncProfilerStitchedFrame> frames = context.Frames;
+            if (frames[targetIndex].Origin != AsyncProfilerStitchedFrameOrigin.V1CompletedBody)
+            {
+                return -1;
+            }
+
+            int emitterIndex = targetIndex - 1;
+            bool hasMethodCompletion = false;
+            while (emitterIndex >= 0 && IsV1BuilderCompletionFrame(frames[emitterIndex]))
+            {
+                hasMethodCompletion |= IsSyncFrameKind(frames[emitterIndex], AsyncProfilerStitchSyncFrameKind.V1MethodCompletion);
+                emitterIndex--;
+            }
+
+            bool hasEmitter =
+                hasMethodCompletion && emitterIndex >= 0 &&
+                frames[emitterIndex].SyncClassification.RuntimeKind == AsyncProfilerRuntimeSupport.RuntimeFrameKind.ProfilerMethodCompletion &&
+                HasSameMachineryOwner(context, emitterIndex, targetIndex - emitterIndex) &&
+                context.HasVerifiedV1CompletionAnchor(frames[targetIndex].Context, frames[targetIndex - 1].CodeAddress);
+            return hasEmitter ? emitterIndex : -1;
+        }
+
+        private static bool IsV1BuilderCompletionFrame(AsyncProfilerStitchedFrame frame) =>
+            IsSyncFrameKind(frame, AsyncProfilerStitchSyncFrameKind.V1MethodCompletion) ||
+            frame.SyncClassification.RuntimeKind == AsyncProfilerRuntimeSupport.RuntimeFrameKind.V1BuilderSetResult;
 
         /// <summary>
         /// Removes verified scheduling helpers after the root async call stack.

@@ -25,7 +25,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 throw new ArgumentOutOfRangeException(nameof(count));
             }
 
-            frames[start] = frames[start].WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames);
+            frames[start] = frames[start].WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames);
             frames.RemoveRange(start + 1, count - 1);
             return count - 1;
         }

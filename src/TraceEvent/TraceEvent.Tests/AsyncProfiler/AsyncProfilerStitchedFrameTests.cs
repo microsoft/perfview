@@ -53,7 +53,7 @@ namespace TraceEventTests
                     new AsyncProfilerStitchSyncFrame(CA(40), MI(41),
                         AsyncProfilerStitchSyncFrameKind.None, MI(31)), callStack),
                 AsyncProfilerStitchedFrame.CreateSync(sync, otherCallStack),
-                frame.WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames),
+                frame.WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames),
             };
             Assert.All(distinct, candidate => Assert.False(frame.Equals(candidate)));
             Assert.False(AsyncProfilerStitchedFrame.CreateAsyncCurrent(CA(40), MI(41), callStack, 0)
@@ -79,9 +79,9 @@ namespace TraceEventTests
                 ? AsyncProfilerStitchedFrame.CreateSynthetic("Label")
                 : AsyncProfilerStitchedFrame.CreateAsyncCurrent(CA(40), MI(41), callStack, 0, MI(30));
             AsyncProfilerStitchedFrame changed =
-                frame.WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames);
+                frame.WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames);
 
-            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, changed.Presentation);
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, changed.Presentation);
             Assert.Same(frame.Segment, changed.Segment);
             Assert.Same(frame.DisplayName, changed.DisplayName);
             Assert.Equal(frame, changed.WithPresentation(frame.Presentation));

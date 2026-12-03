@@ -144,7 +144,7 @@ namespace TraceEventTests
             scenario.AssertTransformContext = context =>
             {
                 AsyncProfilerStitchedFrame marker = context.Frames[calleeCount];
-                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, marker.Presentation);
+                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, marker.Presentation);
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
                 Assert.Contains("CreateDispatcher", context.TraceLog.CodeAddresses[marker.CodeAddress].FullMethodName);
                 AsyncProfilerStitchedFrame current = Assert.Single(context.Frames.Where(frame =>
@@ -261,7 +261,7 @@ namespace TraceEventTests
             scenario.AssertTransformContext = context =>
             {
                 AsyncProfilerStitchedFrame marker = context.Frames[2];
-                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, marker.Presentation);
+                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, marker.Presentation);
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
                 Assert.Contains("get_DispatcherId", context.TraceLog.CodeAddresses[marker.CodeAddress].FullMethodName);
                 Assert.Same(context.Frames.First(frame =>
@@ -391,7 +391,7 @@ namespace TraceEventTests
             scenario.AssertTransformContext = context =>
             {
                 AsyncProfilerStitchedFrame marker = Assert.Single(context.Frames.Where(frame =>
-                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames));
+                    frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames));
                 AsyncProfilerStitchedFrame current = Assert.Single(context.Frames.Where(frame =>
                     frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncCurrent));
                 Assert.Same(current.Context, marker.Context);
@@ -460,7 +460,7 @@ namespace TraceEventTests
                     Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, context.Frames[2].Origin);
                     Assert.Equal(AsyncProfilerStitchedFramePresentation.Native, context.Frames[2].Presentation);
                     Assert.False(context.ClassifyBoundary(context.Frames[1].CodeAddress).IsDispatchMarker);
-                    Assert.Equal(grouped ? AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames :
+                    Assert.Equal(grouped ? AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames :
                         AsyncProfilerStitchedFramePresentation.Native, context.Frames[1].Presentation);
                     Assert.DoesNotContain(context.Frames, frame =>
                         frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget);
@@ -555,7 +555,7 @@ namespace TraceEventTests
                     context.Frames.Take(callees.Length).Select(frame =>
                         context.TraceLog.CodeAddresses[frame.CodeAddress].FullMethodName));
                 AsyncProfilerStitchedFrame marker = context.Frames[callees.Length + (obstruction == "none" ? 0 : 1)];
-                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames, marker.Presentation);
+                Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, marker.Presentation);
                 Assert.Equal(AsyncProfilerStitchedFrameOrigin.Sync, marker.Origin);
                 Assert.Contains(obstruction == "none" ? method : "AwaitUnsafeOnCompleted",
                     context.TraceLog.CodeAddresses[marker.CodeAddress].FullMethodName);

@@ -269,7 +269,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         /// <summary>
         /// Builds the stitched call stack for one sample, reusing the supplied output buffers.
-        /// Matches each active async call stack to its physical frames, then adds its missing async callers.
+        /// A call stack still open at trace end can be stale when its end events are missing. If the physical stack
+        /// does not verify one, the sample is stitched again without it, so stale frames are not attached to unrelated work.
         /// </summary>
         private static void StitchInto(IReadOnlyList<AsyncProfilerStitchSyncFrame> syncLeafToRoot,
             IReadOnlyList<AsyncProfilerCallStack> segmentsLeafToRoot, long timestampQpc,
@@ -283,6 +284,60 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             Func<CodeAddressIndex, AsyncProfilerRuntimeSupport> runtimeSupportResolver,
             AsyncProfilerRuntimeSupport runtimeSupport, TraceLog runtimeTraceLog,
             AsyncProfilerCallStacksIndex index = null, AsyncProfilerRuntimeResolver runtimeResolver = null)
+        {
+            StitchOnce(syncLeafToRoot, segmentsLeafToRoot, timestampQpc, classify, methodCompletionObserved,
+                methodCompletionObservedByProcess, processIndex, methodOf, trace, output, diagnostics, stitchingState,
+                placements, runtimeSupportResolver, runtimeSupport, runtimeTraceLog, index, runtimeResolver);
+            if (stitchingState.FirstUnverifiedOpenCallStack < 0)
+            {
+                return;
+            }
+
+            // Rare: allocate only when an open call stack is rejected. Each pass removes one, so the loop ends.
+            // Each pass clears the diagnostics, so traced rejection reasons are collected and noted at the end.
+            var remaining = new List<AsyncProfilerCallStack>(segmentsLeafToRoot);
+            var rejected = new List<AsyncProfilerCallStack>();
+            List<string> rejectionNotes = trace ? new List<string>() : null;
+            while (stitchingState.FirstUnverifiedOpenCallStack >= 0)
+            {
+                int rejectedIndex = stitchingState.FirstUnverifiedOpenCallStack;
+                AsyncProfilerCallStack rejectedCallStack = remaining[rejectedIndex];
+                rejectionNotes?.Add(
+                    $"{rejectedCallStack.Frames.Kind} call stack (depth {rejectedCallStack.Depth}, start QPC {rejectedCallStack.StartQpc}): " +
+                    stitchingState.FirstUnverifiedOpenCallStackReason);
+                rejected.Add(rejectedCallStack);
+                remaining.RemoveAt(rejectedIndex);
+                StitchOnce(syncLeafToRoot, remaining, timestampQpc, classify, methodCompletionObserved,
+                    methodCompletionObservedByProcess, processIndex, methodOf, trace, output, diagnostics, stitchingState,
+                    placements, runtimeSupportResolver, runtimeSupport, runtimeTraceLog, index, runtimeResolver);
+            }
+
+            stitchingState.SetRejectedUnterminatedCallStacks(rejected);
+            diagnostics.UnterminatedCallStacksRejected = rejected.Count;
+            if (trace)
+            {
+                diagnostics.Note(
+                    $"Rejected {rejected.Count} call stack(s) open at trace end that the physical stack did not verify: " +
+                    string.Join("; ", rejectionNotes) + ".");
+            }
+        }
+
+        /// <summary>
+        /// Runs one stitch pass for one sample, reusing the supplied output buffers.
+        /// Matches each active async call stack to its physical frames, then adds its missing async callers.
+        /// </summary>
+        private static void StitchOnce(IReadOnlyList<AsyncProfilerStitchSyncFrame> syncLeafToRoot,
+            IReadOnlyList<AsyncProfilerCallStack> segmentsLeafToRoot, long timestampQpc,
+            Func<CodeAddressIndex, AsyncProfilerCallStackStitchBoundaryInfo> classify,
+            Func<AsyncCallstackKind, bool> methodCompletionObserved,
+            Func<ProcessIndex, AsyncCallstackKind, long, bool> methodCompletionObservedByProcess,
+            ProcessIndex processIndex, Func<CodeAddressIndex, MethodIndex> methodOf, bool trace,
+            List<AsyncProfilerStitchedFrame> output, AsyncProfilerCallStackDiagnostics diagnostics,
+            AsyncProfilerCallStackStitchingState stitchingState,
+            List<AsyncProfilerCallStackPlacement> placements,
+            Func<CodeAddressIndex, AsyncProfilerRuntimeSupport> runtimeSupportResolver,
+            AsyncProfilerRuntimeSupport runtimeSupport, TraceLog runtimeTraceLog,
+            AsyncProfilerCallStacksIndex index, AsyncProfilerRuntimeResolver runtimeResolver)
         {
             output.Clear();
             diagnostics.Clear();
@@ -338,8 +393,20 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     return false;
                 }
 
-                StitchV2DispatchWithoutWrapper(in context);
+                StitchV2DispatchWithoutWrapper(in context, sync.Count, false, out _);
                 return true;
+            }
+
+            if (context.Segments.Count > 1 &&
+                FindFirstV2DispatchPair(sync, wrapperPosition, context.Classify) >= 0)
+            {
+                if (StitchV2DispatchWithoutWrapper(in context, wrapperPosition, true, out syncPosition))
+                {
+                    return true;
+                }
+
+                firstSegmentIndex = 1;
+                return false;
             }
 
             if (!IsSampledV2WrapperEntry(sync, wrapperPosition) ||
@@ -356,12 +423,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 AsyncProfilerRuntimeSupport entrySupport = context.GetRuntimeSupport(sync[wrapperPosition].CodeAddress);
                 int entryEnd = wrapperPosition + 1;
                 entryEnd += MatchDispatchInfrastructure(in context, entrySupport, AsyncCallstackKind.RuntimeAsync, wrapperPosition, wrapperPosition + 1);
-
-                AsyncProfilerCallStack outer = context.Segments[1];
-                bool outerVerified = outer.Frames.Kind == AsyncCallstackKind.RuntimeAsync
-                    ? FindEnclosingV2CurrentSyncFrame(in context, outer, entryEnd) >= 0
-                    : FindBoundary(sync, entryEnd, outer.Frames.Kind, context.Classify, out _) < sync.Count;
-                if (outerVerified)
+                if (IsEnclosingCallStackVerified(in context, entryEnd))
                 {
                     physicalEnd = entryEnd;
                 }
@@ -390,30 +452,70 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         }
 
         /// <summary>
-        /// Handles a sample inside V2 dispatch infrastructure with no continuation wrapper. Only a verified
-        /// dispatch pair and recorded progress can identify a target; otherwise the sync layout is kept.
+        /// Returns true when the next enclosing call stack (<c>Segments[1]</c>) has a verified physical match
+        /// at or rootward of <paramref name="innerEnd"/>, so an unidentified inner slice can stay physical
+        /// while stitching continues with the enclosing call stack.
         /// </summary>
-        private static void StitchV2DispatchWithoutWrapper(in StitchContext context)
+        private static bool IsEnclosingCallStackVerified(in StitchContext context, int innerEnd)
+        {
+            AsyncProfilerCallStack outer = context.Segments[1];
+            return outer.Frames.Kind == AsyncCallstackKind.RuntimeAsync
+                ? FindEnclosingV2CurrentSyncFrame(in context, outer, innerEnd) >= 0
+                : FindBoundary(context.Sync, innerEnd, outer.Frames.Kind, context.Classify, out _,
+                    outer, context.MethodOf) < context.Sync.Count;
+        }
+
+        /// <summary>
+        /// Handles a V2 segment whose dispatch pair has no continuation wrapper before its enclosing boundary.
+        /// Only a verified dispatch pair and recorded progress can identify a target. Otherwise a nested segment keeps
+        /// its dispatch slice physical and continues with a verified enclosing call stack; if that is not possible,
+        /// the whole sample keeps the sync layout.
+        /// </summary>
+        private static bool StitchV2DispatchWithoutWrapper(in StitchContext context, int searchEnd,
+            bool continueWithEnclosingCallStacks, out int syncPosition)
         {
             IReadOnlyList<AsyncProfilerStitchSyncFrame> sync = context.Sync;
             AsyncProfilerCallStack segment = context.Segments[0];
-            if (context.Segments.Count != 1 ||
+            syncPosition = sync.Count;
+            if ((!continueWithEnclosingCallStacks && context.Segments.Count != 1) ||
                 !TryFindV2DispatchTargetWithoutWrapper(in context, segment,
+                    searchEnd, continueWithEnclosingCallStacks,
                     out int dispatchStart, out int dispatchEnd, out int completedFrameCount))
             {
+                // The caller found a dispatch pair before the enclosing wrapper. Keep only that inner slice
+                // physical when the enclosing call stack is independently verified, as for a sampled dispatch entry.
+                int pairStart = continueWithEnclosingCallStacks
+                    ? FindFirstV2DispatchPair(sync, searchEnd, context.Classify)
+                    : -1;
+                if (pairStart >= 0 && IsEnclosingCallStackVerified(in context, pairStart + 2))
+                {
+                    syncPosition = pairStart + 2;
+                    UseV2SyncLayout(in context, syncPosition);
+                    context.CountProcessedCallStack();
+                    if (context.Trace)
+                    {
+                        context.Diagnostics.Note(
+                            "Inner V2 not stitched: no verified wrapper-free dispatch target; retained its dispatch slice and continued with the enclosing call stack.");
+                    }
+
+                    return false;
+                }
+
                 UseV2SyncLayout(in context, sync.Count);
                 if (context.Trace)
                 {
-                    context.Diagnostics.Note("V2 not stitched: no continuation-wrapper root-ward of the leaf; used the sync layout.");
+                    context.Diagnostics.Note(continueWithEnclosingCallStacks
+                        ? "V2 not stitched: no verified wrapper-free dispatch target before the enclosing wrapper; used the sync layout."
+                        : "V2 not stitched: no continuation-wrapper root-ward of the leaf; used the sync layout.");
                 }
 
-                return;
+                return true;
             }
 
             // Keep sampled callees, represent the dispatch pair, and add the target's async callers.
             List<AsyncProfilerStitchedFrame> output = context.Output;
             context.AddSyncFrames(0, dispatchStart, segment);
-            output.Add(AsyncProfilerStitchedFrame.CreateAsyncDispatcherFrames(sync[dispatchStart], segment));
+            output.Add(AsyncProfilerStitchedFrame.CreateAsyncInfrastructureFrames(sync[dispatchStart], segment));
             output.Add(AsyncProfilerStitchedFrame.CreateAsyncDispatchTarget(segment, completedFrameCount));
             for (int k = completedFrameCount + 1; k < segment.Frames.FrameCount; k++)
             {
@@ -421,16 +523,25 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             }
 
             context.Placements?.Add(new AsyncProfilerCallStackPlacement(segment, 0, output.Count, sync[dispatchStart].CodeAddress, sync[dispatchStart + 1].CodeAddress));
-            context.AddSyncFrames(dispatchEnd, sync.Count, null);
-
             context.CountProcessedCallStack();
             context.Diagnostics.V2InfrastructureFramesCollapsed += dispatchEnd - dispatchStart;
             if (context.Trace)
             {
                 context.Diagnostics.Note(
                     $"V2 dispatch target without wrapper: completed={completedFrameCount}; " +
-                    "represented the verified dispatch pair with an async dispatcher marker.");
+                    (continueWithEnclosingCallStacks
+                        ? "represented the verified dispatch pair with an async dispatcher marker; continuing with enclosing call stacks."
+                        : "represented the verified dispatch pair with an async dispatcher marker."));
             }
+
+            if (continueWithEnclosingCallStacks)
+            {
+                syncPosition = dispatchEnd;
+                return false;
+            }
+
+            context.AddSyncFrames(dispatchEnd, sync.Count, null);
+            return true;
         }
 
         /// <summary>Keeps the leading physical frames unstitched because no V2 target could be identified.</summary>
@@ -456,6 +567,20 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             MatchCurrentFrame(in context, ref match);
             ChoosePhysicalEnd(in context, ref match);
 
+            // Record the leaf-most unverified open call stack. The caller removes it and stitches again.
+            if (context.State.FirstUnverifiedOpenCallStack < 0 && IsUnverifiedOpenCallStack(in match))
+            {
+                context.State.FirstUnverifiedOpenCallStack = segmentIndex;
+                if (context.Trace)
+                {
+                    context.State.FirstUnverifiedOpenCallStackReason = match.CurrentMethodMismatch
+                        ? "its current method did not match the physical stack"
+                        : match.BoundaryFound
+                            ? "its V1 dispatcher did not identify it and its current method was not on the physical stack"
+                            : "no dispatch boundary was found";
+                }
+            }
+
             AddPhysicalFrames(in context, in match);
             AddAsyncFrames(in context, in match);
             NoteStitchedCallStack(in context, in match);
@@ -463,12 +588,49 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             return AdvancePastCallStack(in context, ref match);
         }
 
+        /// <summary>
+        /// Whether a call stack still open at trace end lacks physical evidence that it is running in this sample.
+        /// Its end events may be missing, so only a matched dispatcher or a recovered physical alignment keeps it.
+        /// A V1 dispatcher that does not name its state machine (a standalone dispatcher or a shared-generic box)
+        /// can belong to any work, so V1 also needs a matched owner or its current or completing method on the stack.
+        /// Closed call stacks are bounded by their end events and are never rejected.
+        /// </summary>
+        private static bool IsUnverifiedOpenCallStack(in CallStackMatch match)
+        {
+            if (match.Segment.EndQpc != long.MaxValue)
+            {
+                return false;
+            }
+
+            if (match.CurrentMethodMismatch)
+            {
+                return true;
+            }
+
+            if (match.IsV1 && match.BoundaryFound)
+            {
+                return !match.V1DispatcherOwnerVerified &&
+                    match.CurrentSyncPosition < 0 &&
+                    match.CompletingSyncPosition < 0 &&
+                    !match.V1CompletionAmbiguous;
+            }
+
+            return !match.BoundaryFound && !match.IncompleteRoot && !match.RecoveredInner;
+        }
+
         /// <summary>Finds the call stack's dispatcher and the end of the physical frames it can claim.</summary>
         private static void MatchDispatchBoundary(in StitchContext context, ref CallStackMatch match)
         {
             IReadOnlyList<AsyncProfilerStitchSyncFrame> sync = context.Sync;
-            match.BoundaryPosition = FindBoundary(sync, match.SyncStart, match.Kind, context.Classify, out match.BoundaryInfo);
+            match.BoundaryPosition = FindBoundary(sync, match.SyncStart, match.Kind, context.Classify, out match.BoundaryInfo,
+                match.Segment, context.MethodOf);
             match.BoundaryFound = match.BoundaryPosition < sync.Count;
+
+            // FindBoundary skips dispatchers owned by another resolved state machine, so a resolved owner here matches.
+            match.V1DispatcherOwnerVerified =
+                match.IsV1 && match.BoundaryFound &&
+                sync[match.BoundaryPosition].DispatcherStateMachineMethod != MethodIndex.Invalid &&
+                GetV1DispatcherOwner(match.Segment, context.MethodOf) != MethodIndex.Invalid;
             match.Support = match.BoundaryFound
                 ? context.GetRuntimeSupport(sync[match.BoundaryPosition].CodeAddress)
                 : context.RuntimeSupport;
@@ -560,7 +722,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     ? FindCurrentSyncFrame(match.Frames, match.CompletedFrameCount, sync, match.SyncStart, match.SyncEnd,
                         context.MethodOf, match.BoundaryFound || match.RecoveredSyncEnd >= 0)
                     : FindCurrentV2SyncFrame(match.Frames, match.CompletedFrameCount, sync, match.SyncStart, match.BoundaryPosition,
-                        context.MethodOf, match.BoundaryFound, context.Diagnostics, context.State);
+                        context.MethodOf, match.BoundaryFound, context.Diagnostics, context.State,
+                        out match.CurrentMethodMismatch);
             }
 
             // Completion counts cannot identify the current occurrence of a repeated V1 method.
@@ -686,7 +849,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 if (frame.IsStateMachineBoxCarrier)
                 {
                     // The box identifies a pending target, not an executing application body.
-                    output.Add(AsyncProfilerStitchedFrame.CreateAsyncDispatcherFrames(physicalFrame, segment));
+                    output.Add(AsyncProfilerStitchedFrame.CreateAsyncInfrastructureFrames(physicalFrame, segment));
                 }
 
                 output.Add(frame);
@@ -695,7 +858,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             if (match.InitialV2Dispatch)
             {
                 // Show the retained entry as dispatcher frames rather than an application method.
-                output[output.Count - 1] = output[output.Count - 1].WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames);
+                output[output.Count - 1] = output[output.Count - 1].WithPresentation(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames);
             }
         }
 
@@ -725,7 +888,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 else if (match.NativeV2DispatchTarget)
                 {
                     int entry = IsV2ResumeStub(context.Sync[boundaryPosition - 1]) ? boundaryPosition - 1 : boundaryPosition;
-                    output.Add(AsyncProfilerStitchedFrame.CreateAsyncDispatcherFrames(context.Sync[entry], segment));
+                    output.Add(AsyncProfilerStitchedFrame.CreateAsyncInfrastructureFrames(context.Sync[entry], segment));
                 }
 
                 output.Add(AsyncProfilerStitchedFrame.CreateAsyncDispatchTarget(segment, match.CompletedFrameCount));
@@ -975,6 +1138,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             /// <summary>The dispatcher position, or the physical frame count when it was not found.</summary>
             public int BoundaryPosition;
             public bool BoundaryFound;
+
+            /// <summary>
+            /// The matched V1 dispatcher names a state machine, and it is this call stack's resumed method.
+            /// Without it, a V1 dispatcher only shows that some state machine is running.
+            /// </summary>
+            public bool V1DispatcherOwnerVerified;
             public AsyncProfilerCallStackStitchBoundaryInfo BoundaryInfo;
             public AsyncProfilerRuntimeSupport Support;
 
@@ -998,6 +1167,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             /// <summary>The sampled current method, or -1.</summary>
             public int CurrentSyncPosition;
+
+            /// <summary>
+            /// A resolved V2 frame next to the matched wrapper is not the call stack's current method.
+            /// </summary>
+            public bool CurrentMethodMismatch;
 
             /// <summary>A completed V1 method still returning into its caller, or -1.</summary>
             public int CompletingSyncPosition;
@@ -1190,6 +1364,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         }
 
         private static bool TryFindV2DispatchTargetWithoutWrapper(in StitchContext context, AsyncProfilerCallStack segment,
+            int searchEnd, bool allowNestedActivation,
             out int dispatchStart, out int dispatchEnd, out int completed)
         {
             IReadOnlyList<AsyncProfilerStitchSyncFrame> sync = context.Sync;
@@ -1202,7 +1377,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             completed = segment.GetCompletedFrameCount(timestampQpc);
             bool completionObserved = context.IsCompletionObserved(segment);
 
-            bool sampleInsideCallStack = segment.Depth == 0 && timestampQpc >= segment.StartQpc && timestampQpc < segment.EndQpc;
+            bool sampleInsideCallStack = (allowNestedActivation || segment.Depth == 0) &&
+                timestampQpc >= segment.StartQpc && timestampQpc < segment.EndQpc;
             if (!completionObserved || !sampleInsideCallStack || !HasResolvedAsyncFrame(segment.Frames, completed, methodOf))
             {
                 return false;
@@ -1215,7 +1391,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             // The history guard rules out a later, popped inner context whose dispatcher could still be above
             // this call stack. Earlier, popped dispatchers may remain among its callers and are left unassociated.
-            for (int i = 0; i < sync.Count; i++)
+            for (int i = 0; i < searchEnd; i++)
             {
                 AsyncProfilerCallStackStitchBoundaryKind kind = classify(sync[i].CodeAddress).Kind;
                 if (kind == AsyncProfilerCallStackStitchBoundaryKind.V1Dispatcher || kind == AsyncProfilerCallStackStitchBoundaryKind.V2Dispatcher)
@@ -1253,6 +1429,21 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             }
 
             return dispatchEnd >= 0;
+        }
+
+        private static int FindFirstV2DispatchPair(IReadOnlyList<AsyncProfilerStitchSyncFrame> sync, int searchEnd,
+            Func<CodeAddressIndex, AsyncProfilerCallStackStitchBoundaryInfo> classify)
+        {
+            for (int i = 0; i + 1 < searchEnd; i++)
+            {
+                if (classify(sync[i].CodeAddress).Kind == AsyncProfilerCallStackStitchBoundaryKind.V2DispatcherInfrastructure &&
+                    IsV2DispatchPairCandidate(sync, i, classify))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
         }
 
         private static bool HasResolvedAsyncFrame(AsyncProfilerCallStackFrames frames, int frameIndex, Func<CodeAddressIndex, MethodIndex> methodOf) =>
@@ -1405,17 +1596,40 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// <summary>
         /// Finds the first sync frame at or after <paramref name="pSync"/> that is the dispatch boundary matching
         /// <paramref name="segmentKind"/>. Returns its position, or <c>sync.Count</c> if none is found.
+        /// A V1 dispatcher whose resolved box belongs to a state machine other than <paramref name="v1Owner"/>'s
+        /// resumed method runs other work, so the search continues root-ward. Unresolved identities never reject a
+        /// dispatcher. The owner is resolved only when a dispatcher carries an identity.
         /// </summary>
         private static int FindBoundary(IReadOnlyList<AsyncProfilerStitchSyncFrame> sync,
             int pSync, AsyncCallstackKind segmentKind,
             Func<CodeAddressIndex, AsyncProfilerCallStackStitchBoundaryInfo> classify,
-            out AsyncProfilerCallStackStitchBoundaryInfo boundaryInfo)
+            out AsyncProfilerCallStackStitchBoundaryInfo boundaryInfo,
+            AsyncProfilerCallStack v1Owner = null, Func<CodeAddressIndex, MethodIndex> methodOf = null)
         {
+            bool ownerResolved = false;
+            MethodIndex ownerMethod = MethodIndex.Invalid;
             for (int i = pSync; i < sync.Count; i++)
             {
                 AsyncProfilerCallStackStitchBoundaryInfo info = classify(sync[i].CodeAddress);
                 if (BoundaryMatchesCallStackKind(info.Kind, segmentKind))
                 {
+                    MethodIndex dispatcherOwner = sync[i].DispatcherStateMachineMethod;
+                    if (segmentKind == AsyncCallstackKind.StateMachineAsync &&
+                        dispatcherOwner != MethodIndex.Invalid &&
+                        v1Owner != null)
+                    {
+                        if (!ownerResolved)
+                        {
+                            ownerMethod = GetV1DispatcherOwner(v1Owner, methodOf);
+                            ownerResolved = true;
+                        }
+
+                        if (ownerMethod != MethodIndex.Invalid && dispatcherOwner != ownerMethod)
+                        {
+                            continue;
+                        }
+                    }
+
                     boundaryInfo = info;
                     return i;
                 }
@@ -1424,6 +1638,14 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             boundaryInfo = AsyncProfilerCallStackStitchBoundaryInfo.None;
             return sync.Count;
         }
+
+        /// <summary>The resumed state-machine method that owns a V1 call stack's dispatcher.</summary>
+        private static MethodIndex GetV1DispatcherOwner(AsyncProfilerCallStack segment, Func<CodeAddressIndex, MethodIndex> methodOf) =>
+            segment.Frames.Kind == AsyncCallstackKind.StateMachineAsync &&
+            segment.Frames.FrameCount > 0 &&
+            segment.Frames.CodeAddressAt(0) != CodeAddressIndex.Invalid
+                ? methodOf(segment.Frames.CodeAddressAt(0))
+                : MethodIndex.Invalid;
 
         /// <summary>Whether a dispatcher boundary matches an async segment's kind (V2 vs V1).</summary>
         private static bool BoundaryMatchesCallStackKind(AsyncProfilerCallStackStitchBoundaryKind boundaryKind,
@@ -1945,8 +2167,10 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         private static int FindCurrentV2SyncFrame(AsyncProfilerCallStackFrames frames, int completed,
             IReadOnlyList<AsyncProfilerStitchSyncFrame> sync, int pSync, int boundaryPos,
             Func<CodeAddressIndex, MethodIndex> methodOf, bool boundaryFound,
-            AsyncProfilerCallStackDiagnostics diagnostics, AsyncProfilerCallStackStitchingState stitchingState)
+            AsyncProfilerCallStackDiagnostics diagnostics, AsyncProfilerCallStackStitchingState stitchingState,
+            out bool currentMethodMismatch)
         {
+            currentMethodMismatch = false;
             int currentSyncPos = GetV2CurrentSyncCandidateIndex(sync, pSync, boundaryPos);
             if (currentSyncPos < pSync || completed < 0 || completed >= frames.FrameCount)
             {
@@ -1958,6 +2182,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             if (boundaryFound &&
                 expected != MethodIndex.Invalid && actual != MethodIndex.Invalid && expected != actual)
             {
+                currentMethodMismatch = true;
                 stitchingState.HasConsistentPhysicalAlignment = false;
                 diagnostics.AdjacencyMismatches++;
                 if (diagnostics.CanRetainMessage)

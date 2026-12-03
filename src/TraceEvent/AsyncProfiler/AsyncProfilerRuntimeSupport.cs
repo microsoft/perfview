@@ -138,11 +138,17 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             TaskContinuations,
             TaskResult,
             TaskCompletionSourceResult,
+            ValueTaskSourceAsTaskAdapter,
             SchedulerEntry,
             RuntimeInitialization,
             ProfilerCapture,
             ProfilerEmission,
             ProfilerResume,
+            ProfilerMethodCompletion,
+            V1BuilderSetResult,
+            V2ContinuationGetResult,
+            V2AwaiterResultCheck,
+            V2DispatchExceptionRouting,
         }
 
         /// <summary>Checks the CoreLib symbol prefix, not captured module ownership.</summary>
@@ -290,6 +296,30 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return false;
             }
 
+            return TryGetBoxStateMachineTypeName(frameName, out stateMachineType);
+        }
+
+        /// <summary>
+        /// Extracts the state-machine type from a constructed V1 box's dispatcher method.
+        /// The caller resolves its identity and uses it only to reject a dispatcher owned by other work.
+        /// </summary>
+        public virtual bool TryGetDispatcherStateMachineTypeName(string frameName, bool isHostModule, out string stateMachineType)
+        {
+            stateMachineType = null;
+            if (!isHostModule ||
+                GetBareMethodName(frameName) != AsyncProfilerCallStackStitchBoundary.MoveNextAsDispatcherName ||
+                !IsCommonV1DispatcherInfrastructure(frameName))
+            {
+                return false;
+            }
+
+            return TryGetBoxStateMachineTypeName(frameName, out stateMachineType);
+        }
+
+        /// <summary>Extracts TStateMachine from a method declared on a constructed state-machine box type.</summary>
+        private static bool TryGetBoxStateMachineTypeName(string frameName, out string stateMachineType)
+        {
+            stateMachineType = null;
             string declaringType = GetDeclaringTypeName(frameName);
             int argumentsStart = declaringType.IndexOf('[');
             if (argumentsStart < 0)
@@ -373,7 +403,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             classification.Kind == AsyncProfilerStitchSyncFrameKind.V1BoxCallback ||
             classification.RuntimeKind == RuntimeFrameKind.V1AwaiterRegistration ||
             classification.Kind == AsyncProfilerStitchSyncFrameKind.AwaiterHelper ||
-            classification.Kind == AsyncProfilerStitchSyncFrameKind.FaultHandling;
+            classification.Kind == AsyncProfilerStitchSyncFrameKind.FaultHandling ||
+            classification.RuntimeKind == RuntimeFrameKind.V2DispatchExceptionRouting;
 
         /// <summary>Identifies individually removable helpers outside protected or rejected sequences.</summary>
         public virtual bool IsOptionalInfrastructureFrame(
@@ -417,6 +448,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     break;
                 case AsyncProfilerRuntimeSequenceKind.V2CompletionHandoff:
                     match = MatchV2CompletionHandoff(context, start, end);
+                    break;
+                case AsyncProfilerRuntimeSequenceKind.V2CompletedDispatchHandoff:
+                    match = MatchV2CompletedDispatchHandoff(context, start, end);
+                    break;
+                case AsyncProfilerRuntimeSequenceKind.V2CompletedTaskContinuationHop:
+                    match = MatchV2CompletedTaskContinuationHop(context, start, end);
                     break;
                 case AsyncProfilerRuntimeSequenceKind.V1Startup:
                     match = MatchV1Startup(context, start, end);
@@ -596,7 +633,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 AsyncProfilerStitchedFrame carrier = context.Frames[start + 1];
                 bool hasMatchingCarrier =
                     carrier.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
-                    carrier.Presentation == AsyncProfilerStitchedFramePresentation.AsyncDispatcherFrames &&
+                    carrier.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames &&
                     carrier.CodeAddress == target.CodeAddress &&
                     carrier.BoxedStateMachineMethod == target.BoxedStateMachineMethod &&
                     ReferenceEquals(carrier.Context, target.Context);
@@ -751,6 +788,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         /// <summary>
         /// Matches a continuation bridge, a completion sequence, and two distinct V2 dispatch methods.
+        /// The task-result step is optional when continuations run directly from the V2 dispatch pair.
         /// This completed V2 layout does not prove ownership of an active V1 call stack or its caller.
         /// </summary>
         protected virtual AsyncProfilerRuntimeSequenceMatch MatchV2CompletionHandoff(
@@ -761,42 +799,85 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return default;
             }
 
+            int completionLength;
             AsyncProfilerRuntimeSequenceMatch pair = MatchTaskCompletion(context, start + 1, end);
-            if (!pair.IsMatch)
+            if (pair.IsMatch)
             {
-                if (pair.IsRejected)
-                {
-                    return AsyncProfilerRuntimeSequenceMatch.Reject(Math.Min(end - start, pair.Length + 3));
-                }
-
-                return default;
+                completionLength = pair.Length;
             }
-
-            int dispatch = start + 1 + pair.Length;
-            if (end - dispatch < 2)
+            else if (pair.IsRejected)
             {
-                return default;
+                return AsyncProfilerRuntimeSequenceMatch.Reject(Math.Min(end - start, pair.Length + 3));
             }
-
-            AsyncProfilerStitchedFrame firstDispatch = context.Frames[dispatch];
-            AsyncProfilerStitchedFrame secondDispatch = context.Frames[dispatch + 1];
-            if (firstDispatch.Origin != AsyncProfilerStitchedFrameOrigin.Sync || secondDispatch.Origin != AsyncProfilerStitchedFrameOrigin.Sync)
+            else if (end - start >= 2 && IsHelperFrame(context.Frames[start + 1], RuntimeFrameKind.TaskContinuations))
+            {
+                // The V2 dispatch loop can run a completed task's continuations without a separate result step.
+                completionLength = 1;
+            }
+            else
             {
                 return default;
             }
 
-            if (context.ClassifyBoundary(firstDispatch.CodeAddress).Kind != AsyncProfilerCallStackStitchBoundaryKind.V2DispatcherInfrastructure ||
-                context.ClassifyBoundary(secondDispatch.CodeAddress).Kind != AsyncProfilerCallStackStitchBoundaryKind.V2DispatcherInfrastructure)
+            return IsV2DispatchPair(context, start + 1 + completionLength, end)
+                ? AsyncProfilerRuntimeSequenceMatch.Match(completionLength + 3)
+                : default;
+        }
+
+        /// <summary>
+        /// Matches the continuation run of a V2 task whose dispatch loop already ended its call stack: the task
+        /// continuation hop (see <see cref="MatchV2CompletedTaskContinuationHop"/>), then two distinct V2 dispatch methods.
+        /// The runtime ends the call stack before completing the task, so these frames have no active call stack.
+        /// </summary>
+        protected virtual AsyncProfilerRuntimeSequenceMatch MatchV2CompletedDispatchHandoff(
+            AsyncProfilerCallStackTransformState context, int start, int end)
+        {
+            int hopLength = GetTaskContinuationHopLength(context, start, end);
+            if (hopLength == 0)
             {
                 return default;
             }
 
-            if (firstDispatch.Method == secondDispatch.Method)
+            int dispatch = start + hopLength;
+            return IsV2DispatchPair(context, dispatch, end)
+                ? AsyncProfilerRuntimeSequenceMatch.Match(hopLength + 2)
+                : default;
+        }
+
+        /// <summary>
+        /// Matches the task continuation hop that resumed a V2 call stack, when its caller is not another V2 dispatch:
+        /// RunContinuations, then an optional TrySetResult, TrySetException or TrySetCanceled step. A faulted or canceled
+        /// step may run its continuations through FinishStageTwo. The completer that called the hop is not matched.
+        /// </summary>
+        protected virtual AsyncProfilerRuntimeSequenceMatch MatchV2CompletedTaskContinuationHop(
+            AsyncProfilerCallStackTransformState context, int start, int end)
+        {
+            int hopLength = GetTaskContinuationHopLength(context, start, end);
+            return hopLength == 0 || IsV2DispatchPair(context, start + hopLength, end)
+                ? default
+                : AsyncProfilerRuntimeSequenceMatch.Match(hopLength);
+        }
+
+        /// <summary>
+        /// Returns the length of RunContinuations plus its optional completion step at <paramref name="start"/>, or 0.
+        /// FinishStageTwo is accepted only between RunContinuations and a faulted or canceled step.
+        /// </summary>
+        private static int GetTaskContinuationHopLength(AsyncProfilerCallStackTransformState context, int start, int end)
+        {
+            if (end - start < 1 || !IsHelperFrame(context.Frames[start], RuntimeFrameKind.TaskContinuations))
             {
-                return default;
+                return 0;
             }
 
-            return AsyncProfilerRuntimeSequenceMatch.Match(pair.Length + 3);
+            int step = start + 1;
+            if (step + 1 < end && IsTaskFrame(context, step, RuntimeNames.Task.FinishStageTwo) &&
+                (IsTaskFrame(context, step + 1, RuntimeNames.Task.TrySetException) ||
+                 IsTaskFrame(context, step + 1, RuntimeNames.Task.TrySetCanceled)))
+            {
+                return 3;
+            }
+
+            return step < end && IsV2TaskCompletionStep(context, step) ? 2 : 1;
         }
 
         /// <summary>Matches Task or value-task-source completion with optional intervening runtime frames.</summary>
@@ -1010,11 +1091,68 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return RuntimeFrameKind.V1BuilderAwaitRegistration;
             }
 
+            if (method == RuntimeNames.Builders.SetResult && typeName == RuntimeNames.Builders.Task)
+            {
+                return new FrameClassification(AsyncProfilerStitchSyncFrameKind.V1MethodHelper, RuntimeFrameKind.V1BuilderSetResult);
+            }
+
             return method == RuntimeNames.Builders.Start ? (FrameClassification)RuntimeFrameKind.V1Startup : AsyncProfilerStitchSyncFrameKind.V1MethodHelper;
         }
 
         private static bool IsHelperFrame(AsyncProfilerStitchedFrame frame, RuntimeFrameKind helper) =>
             frame.Origin == AsyncProfilerStitchedFrameOrigin.Sync && frame.SyncClassification.RuntimeKind == helper;
+
+        /// <summary>Checks for two distinct V2 dispatch methods at <paramref name="dispatch"/>, within [dispatch, end).</summary>
+        private static bool IsV2DispatchPair(AsyncProfilerCallStackTransformState context, int dispatch, int end)
+        {
+            if (end - dispatch < 2)
+            {
+                return false;
+            }
+
+            AsyncProfilerStitchedFrame firstDispatch = context.Frames[dispatch];
+            AsyncProfilerStitchedFrame secondDispatch = context.Frames[dispatch + 1];
+            return firstDispatch.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
+                secondDispatch.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
+                context.ClassifyBoundary(firstDispatch.CodeAddress).Kind == AsyncProfilerCallStackStitchBoundaryKind.V2DispatcherInfrastructure &&
+                context.ClassifyBoundary(secondDispatch.CodeAddress).Kind == AsyncProfilerCallStackStitchBoundaryKind.V2DispatcherInfrastructure &&
+                firstDispatch.Method != secondDispatch.Method;
+        }
+
+        /// <summary>
+        /// Identifies the step that completes a V2 task from its dispatch loop. Faulted and canceled steps are matched
+        /// by name because their classifications are shared with unrelated fault handling.
+        /// </summary>
+        private static bool IsV2TaskCompletionStep(AsyncProfilerCallStackTransformState context, int index)
+        {
+            AsyncProfilerStitchedFrame frame = context.Frames[index];
+            if (IsHelperFrame(frame, RuntimeFrameKind.TaskResult))
+            {
+                return true;
+            }
+
+            return IsTaskFrame(context, index, RuntimeNames.Task.TrySetException) ||
+                IsTaskFrame(context, index, RuntimeNames.Task.TrySetCanceled);
+        }
+
+        /// <summary>
+        /// Identifies a faulted or canceled task completion step (TrySetException or TrySetCanceled) whose only
+        /// leafward work is running the task's continuations. The caller still verifies what called the step and
+        /// that the frames share an owner.
+        /// </summary>
+        public virtual bool IsFaultedTaskContinuationStep(AsyncProfilerCallStackTransformState context, int index) =>
+            index > 0 &&
+            IsHelperFrame(context.Frames[index - 1], RuntimeFrameKind.TaskContinuations) &&
+            (IsTaskFrame(context, index, RuntimeNames.Task.TrySetException) ||
+             IsTaskFrame(context, index, RuntimeNames.Task.TrySetCanceled));
+
+        /// <summary>Checks by name for a physical Sync frame that is <paramref name="method"/> on Task or Task&lt;T&gt;.</summary>
+        private static bool IsTaskFrame(AsyncProfilerCallStackTransformState context, int index, string method)
+        {
+            AsyncProfilerStitchedFrame frame = context.Frames[index];
+            return context.TraceLog != null && frame.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
+                frame.CodeAddress != CodeAddressIndex.Invalid && IsTaskMethod(GetFrameName(context, index), method);
+        }
 
         private static AsyncProfilerRuntimeSequenceMatch MatchOptionalValueTaskSourceCompletion(
             AsyncProfilerCallStackTransformState context, int start, int end, string method)
@@ -1187,6 +1325,41 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         private static FrameClassification ClassifyTaskAndThreadingInfrastructure(string frameName, string method)
         {
+            if (IsValueTaskSourceAsTaskAdapter(frameName, method))
+            {
+                return RuntimeFrameKind.ValueTaskSourceAsTaskAdapter;
+            }
+
+            bool isV2ContinuationGetResult =
+                (method == RuntimeNames.RuntimeAsyncTaskContinuation.GetResult &&
+                 IsMethodOnType(frameName, RuntimeNames.RuntimeAsyncTaskContinuation.Type, method)) ||
+                (method == RuntimeNames.AsyncHelpers.GetResult &&
+                 IsMethodOnType(frameName, RuntimeNames.AsyncHelpers.ValueTaskSourceContinuationType, method));
+            if (isV2ContinuationGetResult)
+            {
+                return RuntimeFrameKind.V2ContinuationGetResult;
+            }
+
+            bool isTaskAwaiterResultCheck =
+                (method == RuntimeNames.TaskAwaiter.ValidateEnd ||
+                 method == RuntimeNames.TaskAwaiter.HandleNonSuccessAndDebuggerNotification) &&
+                IsMethodOnType(frameName, RuntimeNames.TaskAwaiter.Type, method);
+            if (isTaskAwaiterResultCheck)
+            {
+                // Keep the general TaskAwaiter helper kind so existing awaiter cleanup still applies.
+                return new FrameClassification(
+                    AsyncProfilerStitchSyncFrameKind.AwaiterHelper, RuntimeFrameKind.V2AwaiterResultCheck);
+            }
+
+            // The dispatch loop's catch walks continuations to the next handler before resuming or faulting the task.
+            bool isV2DispatchExceptionRouting =
+                method == RuntimeNames.AsyncHelpers.UnwindToPossibleHandler &&
+                IsMethodOnType(frameName, RuntimeNames.AsyncHelpers.RuntimeAsyncTaskType, method);
+            if (isV2DispatchExceptionRouting)
+            {
+                return RuntimeFrameKind.V2DispatchExceptionRouting;
+            }
+
             if (method == RuntimeNames.ThreadPool.Dispatch && IsMethodOnType(frameName, RuntimeNames.ThreadPool.WorkQueueType, method))
             {
                 return RuntimeFrameKind.SchedulerEntry;
@@ -1249,6 +1422,27 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             return AsyncProfilerStitchSyncFrameKind.None;
         }
 
+        private static bool IsValueTaskSourceAsTaskAdapter(string frameName, string method)
+        {
+            if (string.IsNullOrEmpty(method) || string.IsNullOrEmpty(frameName))
+            {
+                return false;
+            }
+
+            int typeStart = IsHostModuleQualifiedFrame(frameName) ? HostModuleName.Length + 1 : 0;
+            return IsNestedInType(frameName, typeStart, RuntimeNames.ValueTaskSourceAsTask.GenericType) ||
+                IsNestedInType(frameName, typeStart, RuntimeNames.ValueTaskSourceAsTask.Type);
+        }
+
+        /// <summary>Returns true when the frame's declaring type is nested in <paramref name="parentType"/>.</summary>
+        private static bool IsNestedInType(string frameName, int typeStart, string parentType)
+        {
+            int typeEnd = typeStart + parentType.Length;
+            return frameName.Length > typeEnd + 1 &&
+                string.CompareOrdinal(frameName, typeStart, parentType, 0, parentType.Length) == 0 &&
+                frameName[typeEnd] == '+';
+        }
+
         private static FrameClassification ClassifyProfilerInfrastructure(string frameName, string method)
         {
             if (method == RuntimeNames.Profiler.CreateDispatcher && IsMethodOnType(frameName, RuntimeNames.Profiler.DispatcherInfoType, method))
@@ -1271,6 +1465,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             if (method == RuntimeNames.Profiler.Resume && IsMethodOnType(frameName, RuntimeNames.Profiler.ResumeContextType, method))
             {
                 return RuntimeFrameKind.ProfilerResume;
+            }
+
+            // Still a general profiler helper; the runtime kind only lets a verified completion anchor it.
+            if (method == RuntimeNames.Profiler.Complete && IsMethodOnType(frameName, RuntimeNames.Profiler.CompleteMethodType, method))
+            {
+                return new FrameClassification(AsyncProfilerStitchSyncFrameKind.ProfilerHelper, RuntimeFrameKind.ProfilerMethodCompletion);
             }
 
             bool isClassInitialization =
