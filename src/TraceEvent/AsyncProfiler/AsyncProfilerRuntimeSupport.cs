@@ -149,6 +149,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             V2ContinuationGetResult,
             V2AwaiterResultCheck,
             V2DispatchExceptionRouting,
+            V2InstrumentedResume,
         }
 
         /// <summary>Checks the CoreLib symbol prefix, not captured module ownership.</summary>
@@ -367,13 +368,24 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 ? AsyncProfilerCallStackStitchBoundaryKind.V1DispatcherInfrastructure
                 : AsyncProfilerCallStackStitchBoundaryKind.V2DispatcherInfrastructure;
 
-            int next = start;
+            // Unoptimized code keeps the V2 resume helpers between the wrapper and the dispatch loop.
+            int dispatchStart = start;
+            if (kind == AsyncCallstackKind.RuntimeAsync)
+            {
+                while (dispatchStart < end && dispatchStart - start < 2 &&
+                    frames[dispatchStart].Classification.RuntimeKind == RuntimeFrameKind.V2InstrumentedResume)
+                {
+                    dispatchStart++;
+                }
+            }
+
+            int next = dispatchStart;
             while (next < end && classify(frames[next].CodeAddress).Kind == expected)
             {
                 next++;
             }
 
-            return next == start ? default : AsyncProfilerRuntimeSequenceMatch.Match(next - start);
+            return next == dispatchStart ? default : AsyncProfilerRuntimeSequenceMatch.Match(next - start);
         }
 
         /// <summary>
@@ -1471,6 +1483,17 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             if (method == RuntimeNames.Profiler.Complete && IsMethodOnType(frameName, RuntimeNames.Profiler.CompleteMethodType, method))
             {
                 return new FrameClassification(AsyncProfilerStitchSyncFrameKind.ProfilerHelper, RuntimeFrameKind.ProfilerMethodCompletion);
+            }
+
+            // Optimized code inlines these resume helpers; a verified V2 dispatch span may absorb them.
+            if (method == RuntimeNames.Profiler.Dispatch && IsMethodOnType(frameName, RuntimeNames.Profiler.ContinuationWrapperType, method))
+            {
+                return new FrameClassification(AsyncProfilerStitchSyncFrameKind.ProfilerHelper, RuntimeFrameKind.V2InstrumentedResume);
+            }
+
+            if (method == RuntimeNames.AsyncHelpers.ResumeContinuation && IsMethodOnType(frameName, RuntimeNames.AsyncHelpers.InstrumentationHelpersType, method))
+            {
+                return RuntimeFrameKind.V2InstrumentedResume;
             }
 
             bool isClassInitialization =

@@ -456,6 +456,24 @@ namespace TraceEventTests
         }
 
         [Theory]
+        [InlineData("System.Private.CoreLib!System.Runtime.CompilerServices.AsyncProfiler+ContinuationWrapper.Dispatch(value class System.Runtime.CompilerServices.AsyncDispatcherInfo&,class System.Runtime.CompilerServices.Continuation)", true, true)]
+        [InlineData("System.Private.CoreLib!System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncInstrumentationHelpers.ResumeContinuation(value class System.Runtime.CompilerServices.AsyncDispatcherInfo&,class System.Runtime.CompilerServices.Continuation)", false, true)]
+        [InlineData("System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncInstrumentationHelpers.ResumeContinuationExtra()", false, false)]
+        [InlineData("System.Runtime.CompilerServices.AsyncHelpers+OtherHelpers.ResumeContinuation()", false, false)]
+        [InlineData("System.Runtime.CompilerServices.AsyncProfiler+ContinuationWrapper.Continuation_Wrapper_3(class System.Runtime.CompilerServices.Continuation)", true, false)]
+        public void V2InstrumentedResume_IsRecognizedOnlyForResumeHelpers(string name, bool profilerHelper, bool expected)
+        {
+            string normalized = AsyncProfilerMethodNames.NormalizeMethodName(name);
+            foreach (AsyncProfilerRuntimeSupport support in InitialSupport())
+            {
+                FrameClassification kind = support.ClassifySynchronousFrame(normalized, true);
+                Assert.Equal(expected, kind.RuntimeKind == RuntimeFrameKind.V2InstrumentedResume);
+                Assert.Equal(profilerHelper, kind.Kind == AsyncProfilerStitchSyncFrameKind.ProfilerHelper);
+                Assert.Equal(AsyncProfilerStitchSyncFrameKind.None, support.ClassifySynchronousFrame(normalized, false));
+            }
+        }
+
+        [Theory]
         [InlineData("System.Runtime.CompilerServices.TaskAwaiter.GetResult()", true)]
         [InlineData("System.Runtime.CompilerServices.TaskAwaiter`1[System.Int64].GetResult()", true)]
         [InlineData("System.Runtime.CompilerServices.TaskAwaiter+<>c.<OutputWaitEtwEvents>b__12_0(System.Action,System.Threading.Tasks.Task)", true)]

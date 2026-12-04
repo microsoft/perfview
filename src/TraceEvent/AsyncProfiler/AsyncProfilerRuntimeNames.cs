@@ -132,6 +132,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             public const string CallstackType = Type + "+AsyncCallstack";
             public const string ResumeContextType = Type + "+ResumeAsyncContext";
             public const string CompleteMethodType = Type + "+CompleteAsyncMethod";
+            public const string ContinuationWrapperType = Type + "+ContinuationWrapper";
             public const string EventSourceType = CompilerServicesNamespace + "AsyncProfilerEventSource";
             public const string DiagnosticsType = CompilerServicesNamespace + "AsyncStateMachineDiagnostics`1";
             public const string DispatcherInfoType = CompilerServicesNamespace + "AsyncStateMachineDispatcherInfo";
@@ -141,6 +142,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             public const string EmitEvent = "EmitEvent";
             public const string Resume = "Resume";
             public const string Complete = "Complete";
+            public const string Dispatch = "Dispatch";
         }
 
         // Task and Task<T> are exact declaring types, not arbitrary Task-nested helpers.
@@ -203,6 +205,10 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             // The V2 task that owns the dispatch loop (InstrumentedDispatchContinuations/DispatchContinuations).
             public const string RuntimeAsyncTaskType = CompilerServicesNamespace + "AsyncHelpers+RuntimeAsyncTask`1";
             public const string UnwindToPossibleHandler = "UnwindToPossibleHandler";
+
+            // Instrumented resume helper between the dispatch loop and the continuation wrapper; inlined in optimized code.
+            public const string InstrumentationHelpersType = CompilerServicesNamespace + "AsyncHelpers+RuntimeAsyncInstrumentationHelpers";
+            public const string ResumeContinuation = "ResumeContinuation";
         }
 
         internal static class ExecutionContext

@@ -972,10 +972,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 // Consume verified runtime frames next to this dispatcher before matching the enclosing call stack.
                 // Otherwise they could be mistaken for physical work between the call stacks.
                 int infrastructureCount = MatchDispatchInfrastructure(in context, match.Support, match.Kind, match.BoundaryPosition, syncPosition);
-                if (match.IsV2 && infrastructureCount == 2)
+                int pairStart = syncPosition + infrastructureCount - 2;
+                if (match.IsV2 && infrastructureCount >= 2 &&
+                    context.Classify(sync[pairStart].CodeAddress).Kind == AsyncProfilerCallStackStitchBoundaryKind.V2DispatcherInfrastructure)
                 {
-                    instrumentedDispatch = sync[syncPosition].CodeAddress;
-                    dispatch = sync[syncPosition + 1].CodeAddress;
+                    instrumentedDispatch = sync[pairStart].CodeAddress;
+                    dispatch = sync[pairStart + 1].CodeAddress;
                 }
 
                 syncPosition += infrastructureCount;

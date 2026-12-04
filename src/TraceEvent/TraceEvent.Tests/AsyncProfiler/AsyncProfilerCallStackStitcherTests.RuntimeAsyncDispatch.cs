@@ -57,6 +57,44 @@ namespace TraceEventTests
         }
 
         [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void V2_StitchCollapsesUninlinedResumeHelpersOnlyBeforeDispatchPair(bool dispatchPair)
+        {
+            // Unoptimized code keeps the wrapper's resume helpers between the wrapper and the dispatch loop.
+            var s = new Scenario();
+            s.MarkMethodCompletionObserved(AsyncCallstackKind.RuntimeAsync);
+            AsyncProfilerCallStack seg = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                frameCodeAddrs: new[] { 200, 201 },
+                frameMethods:   new[] {  50,  51 },
+                completions: Completed(0));
+
+            var sync = new List<AsyncProfilerStitchSyncFrame>
+            {
+                s.Sync(90, 50),
+                s.Boundary(91, Wrapper(0)),
+                s.Sync(92, 60, new FrameClassification(AsyncProfilerStitchSyncFrameKind.ProfilerHelper, RuntimeFrameKind.V2InstrumentedResume)),
+                s.Sync(93, 61, RuntimeFrameKind.V2InstrumentedResume),
+            };
+            if (dispatchPair)
+            {
+                sync.Add(s.Boundary(94, s_dispatchContinuation));
+                sync.Add(s.Boundary(95, s_dispatchContinuation));
+            }
+            sync.Add(s.Sync(96, 99));
+
+            AsyncProfilerStitchResult result = s.Run(sync.ToArray(), new[] { seg });
+
+            int[] expectedPhysical = dispatchPair ? new[] { 96 } : new[] { 92, 93, 96 };
+            Assert.Equal(new[] { 90, 201 }.Concat(expectedPhysical).Select(Scenario.CA),
+                result.Frames.Select(frame => frame.CodeAddress));
+            Assert.Equal(dispatchPair ? 4 : 0, result.Diagnostics.V2InfrastructureFramesCollapsed);
+            AsyncProfilerCallStackPlacement placement = Assert.Single(result.SegmentPlacements);
+            Assert.Equal(dispatchPair ? Scenario.CA(94) : CodeAddressIndex.Invalid, placement.InstrumentedDispatch);
+            Assert.Equal(dispatchPair ? Scenario.CA(95) : CodeAddressIndex.Invalid, placement.Dispatch);
+        }
+
+        [Theory]
         [InlineData(false, 0)]
         [InlineData(false, 7)]
         [InlineData(true, 0)]
