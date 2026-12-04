@@ -181,16 +181,14 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 AsyncProfilerRuntimeSequenceMatch hop =
                     context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.V2CompletedTaskContinuationHop, start, frames.Count);
                 // The completer must be resolved runtime code with the hop's owner; an application, foreign or
-                // unresolved completer leaves the stack unchanged. A TaskCompletionSource completion chain belongs to
-                // the resumption-bridge policy, which keeps a rejected chain whole.
+                // unresolved completer leaves the stack unchanged.
                 int completer = start + hop.Length;
                 if (!hop.IsMatch ||
                     completer >= frames.Count ||
                     frames[start].Context != null ||
                     frames[completer].Method == MethodIndex.Invalid ||
                     !HasSameMachineryOwner(context, start, hop.Length + 1) ||
-                    (marker && !HasSameRuntimeOwner(context, frames[anchor], frames[start])) ||
-                    context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.TaskCompletionChain, start, frames.Count).Length != 0)
+                    (marker && !HasSameRuntimeOwner(context, frames[anchor], frames[start])))
                 {
                     continue;
                 }

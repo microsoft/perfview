@@ -858,7 +858,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         protected virtual AsyncProfilerRuntimeSequenceMatch MatchV2CompletedDispatchHandoff(
             AsyncProfilerCallStackTransformState context, int start, int end)
         {
-            int hopLength = GetTaskContinuationHopLength(context, start, end);
+            int hopLength = GetTaskContinuationHopLength(context, start, end, out _);
             if (hopLength == 0)
             {
                 return default;
@@ -874,14 +874,18 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// Matches the task continuation hop that resumed a V2 call stack, when its caller is not another V2 dispatch:
         /// RunContinuations, then an optional TrySetResult, TrySetException or TrySetCanceled step (see
         /// <see cref="GetTaskContinuationHopLength"/>). The completer that called the hop is not matched.
+        /// A TaskCompletionSource completion chain is not a hop; it belongs to the resumption-bridge policy, which keeps
+        /// a rejected chain whole.
         /// </summary>
         protected virtual AsyncProfilerRuntimeSequenceMatch MatchV2CompletedTaskContinuationHop(
             AsyncProfilerCallStackTransformState context, int start, int end)
         {
-            int hopLength = GetTaskContinuationHopLength(context, start, end);
-            return hopLength == 0 || IsV2DispatchPair(context, start + hopLength, end)
-                ? default
-                : AsyncProfilerRuntimeSequenceMatch.Match(hopLength);
+            int hopLength = GetTaskContinuationHopLength(context, start, end, out int continuations);
+            bool isHop =
+                hopLength != 0 &&
+                !IsV2DispatchPair(context, start + hopLength, end) &&
+                context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.TaskCompletionChain, continuations, end).Length == 0;
+            return isHop ? AsyncProfilerRuntimeSequenceMatch.Match(hopLength) : default;
         }
 
         /// <summary>
@@ -890,9 +894,10 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// optional TrySetResult, TrySetException or TrySetCanceled step. Task frames between RunContinuations and the
         /// step are included only when the step is found (see <see cref="FindTaskCompletionStep"/>).
         /// </summary>
-        private static int GetTaskContinuationHopLength(AsyncProfilerCallStackTransformState context, int start, int end)
+        private static int GetTaskContinuationHopLength(AsyncProfilerCallStackTransformState context, int start, int end,
+            out int continuations)
         {
-            int continuations = start;
+            continuations = start;
             while (continuations < end && continuations - start < MaxV2TaskContinuationBridgeFrames &&
                 IsV2TaskContinuationBridgeFrame(context, continuations))
             {

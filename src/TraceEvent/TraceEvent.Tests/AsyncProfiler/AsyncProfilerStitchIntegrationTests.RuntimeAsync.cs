@@ -322,6 +322,22 @@ namespace TraceEventTests
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
+        public void RuntimeAsync_TaskCompletionSourceChainBelowHop_IsNotFolded(bool unoptimized)
+        {
+            Frame[] chain =
+            {
+                Frame.CoreLib("System.Threading.Tasks.Task.RunContinuations(class System.Object)", "Task.RunContinuations"),
+                Frame.CoreLib("System.Threading.Tasks.Task`1[System.Int64].TrySetResult(!0)", "Task.TrySetResult"),
+                Frame.CoreLib("System.Threading.Tasks.TaskCompletionSource`1[System.Int64].SetResult(!0)", "TaskCompletionSource.SetResult"),
+                Frame.CoreLib("System.Threading.Tasks.Task+DelayPromise.CompleteTimedOut()", "DelayPromise.CompleteTimedOut"),
+            };
+            Frame[] frames = (unoptimized ? V2TaskContinuationBridge() : new Frame[0]).Concat(chain).ToArray();
+            CreateCompletedV2DispatchScenario(frames, expectedFolded: 0).AssertProductionStitch();
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
         public void RuntimeAsync_FaultedCascadeWithoutCallStack_IsFoldedIntoDispatchMarker(bool interrupted)
         {
             // A sample in exception routing has no wrapper and no active call stack. The cascade of faulted tasks
