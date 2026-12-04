@@ -512,9 +512,17 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return true;
             }
 
+            // Unoptimized code keeps the V2 resume helpers above the dispatch pair; optimized code inlines them into it.
+            int infrastructureStart = dispatchStart;
+            while (infrastructureStart > 0 && dispatchStart - infrastructureStart < 2 &&
+                sync[infrastructureStart - 1].Classification.RuntimeKind == AsyncProfilerRuntimeSupport.RuntimeFrameKind.V2InstrumentedResume)
+            {
+                infrastructureStart--;
+            }
+
             // Keep sampled callees, represent the dispatch pair, and add the target's async callers.
             List<AsyncProfilerStitchedFrame> output = context.Output;
-            context.AddSyncFrames(0, dispatchStart, segment);
+            context.AddSyncFrames(0, infrastructureStart, segment);
             output.Add(AsyncProfilerStitchedFrame.CreateAsyncInfrastructureFrames(sync[dispatchStart], segment));
             output.Add(AsyncProfilerStitchedFrame.CreateAsyncDispatchTarget(segment, completedFrameCount));
             for (int k = completedFrameCount + 1; k < segment.Frames.FrameCount; k++)
@@ -524,7 +532,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             context.Placements?.Add(new AsyncProfilerCallStackPlacement(segment, 0, output.Count, sync[dispatchStart].CodeAddress, sync[dispatchStart + 1].CodeAddress));
             context.CountProcessedCallStack();
-            context.Diagnostics.V2InfrastructureFramesCollapsed += dispatchEnd - dispatchStart;
+            context.Diagnostics.V2InfrastructureFramesCollapsed += dispatchEnd - infrastructureStart;
             if (context.Trace)
             {
                 context.Diagnostics.Note(

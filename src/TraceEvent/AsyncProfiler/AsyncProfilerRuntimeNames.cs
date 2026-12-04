@@ -155,7 +155,6 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             public const string TrySetException = "TrySetException";
             public const string AddException = "AddException";
             public const string TrySetCanceled = "TrySetCanceled";
-            public const string FinishStageTwo = "FinishStageTwo";
             public const string AddTaskContinuation = "AddTaskContinuation";
             public const string SetContinuationForAwait = "SetContinuationForAwait";
             public const string UnsafeSetContinuationForAwait = "UnsafeSetContinuationForAwait";

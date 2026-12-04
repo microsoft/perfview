@@ -157,14 +157,136 @@ namespace TraceEventTests
         }
 
         [Theory]
-        [InlineData("System.Threading.Tasks.Task.TrySetException(class System.Object)")]
-        [InlineData("System.Threading.Tasks.Task.TrySetCanceled(value class System.Threading.CancellationToken)")]
-        public void RuntimeAsync_FaultedTaskDispatchThroughFinishStageTwo_IsFoldedIntoMarker(string completionStep)
+        [InlineData("System.Threading.Tasks.Task.TrySetException(class System.Object)", 1)]
+        [InlineData("System.Threading.Tasks.Task.TrySetCanceled(value class System.Threading.CancellationToken)", 1)]
+        [InlineData("System.Threading.Tasks.Task.TrySetException(class System.Object)", 5)]
+        [InlineData("System.Threading.Tasks.Task`1[System.Int64].TrySetResult(!0)", 6)]
+        public void RuntimeAsync_CompletedTaskDispatchThroughCompletionStages_IsFoldedIntoMarker(string completionStep, int stages)
         {
+            // Unoptimized code leaves Task's completion stages between RunContinuations and the completion step.
             Frame[] handoff = CompletedV2DispatchHandoff(completionStep, "Outer");
-            Frame finishStageTwo = Frame.CoreLib("System.Threading.Tasks.Task.FinishStageTwo()", "Task.FinishStageTwo");
-            Frame[] faulted = handoff.Take(1).Concat(new[] { finishStageTwo }).Concat(handoff.Skip(1)).ToArray();
-            CreateCompletedV2DispatchScenario(faulted, expectedFolded: faulted.Length).AssertProductionStitch();
+            Frame[] completion = handoff.Take(1).Concat(TaskCompletionStages(stages)).Concat(handoff.Skip(1)).ToArray();
+            CreateCompletedV2DispatchScenario(completion, expectedFolded: completion.Length).AssertProductionStitch();
+        }
+
+        [Fact]
+        public void RuntimeAsync_CompletedTaskDispatchThroughContinuationInvoke_IsFoldedIntoMarker()
+        {
+            // Unoptimized code also leaves the completed task's continuation invoke rootward of the inner dispatch.
+            Frame[] bridge = V2TaskContinuationBridge();
+            Frame[] handoff = CompletedV2DispatchHandoff("System.Threading.Tasks.Task.TrySetException(class System.Object)", "Outer");
+            Frame[] frames = bridge.Concat(handoff.Take(1)).Concat(TaskCompletionStages(5)).Concat(handoff.Skip(1)).ToArray();
+            CreateCompletedV2DispatchScenario(frames, expectedFolded: frames.Length).AssertProductionStitch();
+        }
+
+        [Fact]
+        public void RuntimeAsync_CompletedTaskDispatchWithTooManyCompletionStages_KeepsStagesVisible()
+        {
+            // Past the limit the stages are not recognized; only the continuation run is folded and the rest stays.
+            Frame[] handoff = CompletedV2DispatchHandoff("System.Threading.Tasks.Task.TrySetException(class System.Object)", "Outer");
+            Frame[] completion = handoff.Take(1).Concat(TaskCompletionStages(7)).Concat(handoff.Skip(1)).ToArray();
+            CreateCompletedV2DispatchScenario(completion, expectedFolded: 1).AssertProductionStitch();
+        }
+
+        [Fact]
+        public void RuntimeAsync_CompletedTaskDispatchWithNonTaskCompletionStage_KeepsStagesVisible()
+        {
+            Frame[] handoff = CompletedV2DispatchHandoff("System.Threading.Tasks.Task.TrySetException(class System.Object)", "Outer");
+            Frame[] stages = TaskCompletionStages(2);
+            Frame other = Frame.CoreLib("System.Threading.Tasks.TaskCompletionSource.TrySetException(class System.Exception)",
+                "TaskCompletionSource.TrySetException");
+            Frame[] completion = handoff.Take(1).Concat(new[] { stages[0], other, stages[1] }).Concat(handoff.Skip(1)).ToArray();
+            CreateCompletedV2DispatchScenario(completion, expectedFolded: 1).AssertProductionStitch();
+        }
+
+        [Fact]
+        public void RuntimeAsync_CompletedTaskDispatchWithTooManyContinuationInvokeFrames_IsNotFolded()
+        {
+            Frame[] bridge = V2TaskContinuationBridge();
+            Frame extra = Frame.CoreLib(
+                "System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncTask`1[System.Int64].ExecuteFromThreadPool(class System.Threading.Thread)",
+                "RuntimeAsyncTask.ExecuteFromThreadPool");
+            Frame[] handoff = CompletedV2DispatchHandoff("System.Threading.Tasks.Task.TrySetException(class System.Object)", "Outer");
+            Frame[] frames = new[] { extra, extra, bridge[0], bridge[1] }.Concat(handoff).ToArray();
+            CreateCompletedV2DispatchScenario(frames, expectedFolded: 0).AssertProductionStitch();
+        }
+
+        [Fact]
+        public void RuntimeAsync_TaskContinuationHopThroughCompletionStagesWithoutStep_KeepsStagesVisible()
+        {
+            // Without a completion step the stages are the completer, such as Task.Run's own completion.
+            Frame runContinuations = Frame.CoreLib("System.Threading.Tasks.Task.RunContinuations(class System.Object)", "Task.RunContinuations");
+            Frame[] stages = TaskCompletionStages(5);
+            Frame completer = Frame.CoreLib("System.Threading.Tasks.Task.ExecuteWithThreadLocal(byref,class System.Threading.Thread)",
+                "Task.ExecuteWithThreadLocal");
+            Frame[] frames = new[] { runContinuations }.Concat(stages).Concat(new[] { completer }).ToArray();
+            CreateCompletedV2DispatchScenario(frames, expectedFolded: 1).AssertProductionStitch();
+        }
+
+        /// <summary>
+        /// Builds the leaf-to-root Task completion stages that unoptimized code leaves between RunContinuations and the
+        /// completion step.
+        /// </summary>
+        private static Frame[] TaskCompletionStages(int count)
+        {
+            string[] stages = { "FinishContinuations()", "FinishStageThree()", "FinishStageTwo()", "FinishSlow(bool)", "Finish(bool)",
+                "AtomicStateUpdate(int32,int32)", "NotifyDebuggerOfWaitCompletionIfNecessary()" };
+            return stages.Take(count).Select(stage => Frame.CoreLib("System.Threading.Tasks.Task." + stage,
+                "Task." + stage.Substring(0, stage.IndexOf('(')))).ToArray();
+        }
+
+        /// <summary>
+        /// Builds the leaf-to-root continuation invoke frames that unoptimized code leaves rootward of the inner dispatch.
+        /// </summary>
+        private static Frame[] V2TaskContinuationBridge() => new[]
+        {
+            Frame.CoreLib(
+                "System.Runtime.CompilerServices.AsyncHelpers+RuntimeAsyncTask`1[System.Int64].ExecuteDirectly(class System.Threading.Thread)",
+                "RuntimeAsyncTask.ExecuteDirectly"),
+            Frame.CoreLib(
+                "System.Runtime.CompilerServices.RuntimeAsyncTaskContinuation.Execute(class System.Threading.Tasks.Task)",
+                "RuntimeAsyncTaskContinuation.Execute"),
+        };
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void RuntimeAsync_CompletedTaskDispatchBelowLogicalFrames_BecomesOneMarker(bool unoptimized)
+        {
+            Frame[] handoff = CompletedV2DispatchHandoff("System.Threading.Tasks.Task`1[System.Int64].TrySetResult(!0)", "Outer");
+            if (unoptimized)
+            {
+                handoff = V2TaskContinuationBridge().Concat(handoff.Take(1)).Concat(TaskCompletionStages(1))
+                    .Concat(handoff.Skip(1)).ToArray();
+            }
+
+            Frame work = Frame.App("Scenario.DoWork");
+            Frame current = Frame.App("Scenario.Level3Async");
+            Frame[] logical = { current, Frame.App("Scenario.Level2Async"), Frame.App("Program.Main") };
+            Frame[] tail =
+            {
+                Frame.CoreLib("System.Threading.Channels.AsyncOperation.SetCompletionAndInvokeContinuation()",
+                    "AsyncOperation.SetCompletionAndInvokeContinuation"),
+                Frame.CoreLib("System.Threading.PortableThreadPool+IOCompletionPoller.Poll()", "IOCompletionPoller.Poll"),
+                Frame.CoreLib("System.Threading.Thread.StartCallback()", "Thread.StartCallback"),
+            };
+            new StitchScenario
+            {
+                Sync = new[] { work, current, Frame.V2Wrapper(0), Frame.V2InstrumentedDispatch, Frame.V2Dispatch }
+                    .Concat(handoff).Concat(tail).ToArray(),
+                Async = logical,
+                EnableInfrastructureCleanup = true,
+                VerifySampleWeights = true,
+                ConfigureTraceLog = log => ConfigureCapturedRuntime(log, "12.0.0"),
+                ExpectedStitched = new[] { work }.Concat(logical).Concat(new[] { handoff[0].DispatcherFrames() }).Concat(tail).ToArray(),
+                ExpectedWithoutInfrastructureCleanup = new[] { work }.Concat(logical).Concat(handoff).Concat(tail).ToArray(),
+                ExpectedDiagnostics = new CallStackDiagnosticsExpectation
+                {
+                    SegmentsProcessed = 2,
+                    V2InfrastructureFramesCollapsed = 4,
+                    AsyncInfrastructureFramesCollapsed = handoff.Length * 2,
+                },
+            }.AssertProductionStitch();
         }
 
         [Fact]

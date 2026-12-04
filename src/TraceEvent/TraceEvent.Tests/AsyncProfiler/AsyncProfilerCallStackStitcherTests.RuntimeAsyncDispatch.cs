@@ -563,6 +563,47 @@ namespace TraceEventTests
             Assert.Equal(2, result.SegmentPlacements.Count);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void V2_InnerWrapperFreeDispatch_CollapsesUninlinedResumeHelpersIntoMarker(bool sampledCallee)
+        {
+            // Unoptimized code keeps Dispatch -> ResumeContinuation leaf-ward of the dispatch pair; fold them into the marker.
+            var s = new Scenario();
+            s.MarkMethodCompletionObserved(AsyncCallstackKind.RuntimeAsync);
+            AsyncProfilerCallStack inner = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 400, 401, 402, 403, 404 }, new[] { 70, 71, 72, 73, 74 },
+                completions: Completed(4),
+                frameMethodIds: new ulong[] { 400, 401, 402, 403, 404 },
+                depth: 1);
+            AsyncProfilerCallStack outer = s.Segment(AsyncCallstackKind.RuntimeAsync,
+                new[] { 500, 501 }, new[] { 80, 81 });
+            var sync = new List<AsyncProfilerStitchSyncFrame>();
+            if (sampledCallee)
+            {
+                sync.Add(s.Sync(7, 95));
+            }
+            sync.Add(s.Sync(8, 60, new FrameClassification(AsyncProfilerStitchSyncFrameKind.ProfilerHelper, RuntimeFrameKind.V2InstrumentedResume)));
+            sync.Add(s.Sync(9, 61, RuntimeFrameKind.V2InstrumentedResume));
+            sync.Add(s.Boundary(10, s_dispatchContinuation));
+            sync.Add(s.Boundary(11, s_dispatchContinuation));
+            sync.Add(s.Sync(12, 90));
+            sync.Add(s.Sync(13, 80));
+            sync.Add(s.Boundary(14, Wrapper(0)));
+            sync.Add(s.Boundary(15, s_dispatchContinuation));
+            sync.Add(s.Boundary(16, s_dispatchContinuation));
+            sync.Add(s.Sync(17, 99));
+
+            AsyncProfilerStitchResult result = s.RunWithHistory(sync.ToArray(), new[] { inner, outer }, CreateHistory(inner));
+
+            int[] callees = sampledCallee ? new[] { 7 } : new int[0];
+            Assert.Equal(
+                callees.Concat(new[] { 10, 404, 12, 13, 501, 17 }).Select(Scenario.CA),
+                result.Frames.Select(frame => frame.CodeAddress));
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames, result.Frames[callees.Length].Presentation);
+            Assert.Equal(6, result.Diagnostics.V2InfrastructureFramesCollapsed);
+        }
+
         [Fact]
         public void V2_InnerWrapperFreeDispatch_WithoutVerifiedProgressKeepsDispatchSliceAndStitchesOuter()
         {

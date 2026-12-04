@@ -103,30 +103,61 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     continue;
                 }
 
-                int start = anchor + 1;
-                while (true)
-                {
-                    AsyncProfilerRuntimeSequenceMatch handoff =
-                        context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.V2CompletedDispatchHandoff, start, frames.Count);
-                    if (!handoff.IsMatch ||
-                        frames[start].Context != null ||
-                        !HasSameMachineryOwner(context, start, handoff.Length) ||
-                        !HasSameRuntimeOwner(context, frames[anchor], frames[start]))
-                    {
-                        break;
-                    }
+                RemoveV2CompletedDispatchHandoffs(context, anchor);
+            }
+        }
 
-                    frames.RemoveRange(start, handoff.Length);
-                    context.Diagnostics.AsyncInfrastructureFramesCollapsed += handoff.Length;
+        /// <summary>Removes the completed V2 dispatch handoffs that follow <paramref name="anchor"/> rootward.</summary>
+        private static void RemoveV2CompletedDispatchHandoffs(AsyncProfilerCallStackTransformState context, int anchor)
+        {
+            List<AsyncProfilerStitchedFrame> frames = context.Frames;
+            int start = anchor + 1;
+            while (true)
+            {
+                AsyncProfilerRuntimeSequenceMatch handoff =
+                    context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.V2CompletedDispatchHandoff, start, frames.Count);
+                if (!handoff.IsMatch ||
+                    frames[start].Context != null ||
+                    !HasSameMachineryOwner(context, start, handoff.Length) ||
+                    !HasSameRuntimeOwner(context, frames[anchor], frames[start]))
+                {
+                    return;
                 }
+
+                frames.RemoveRange(start, handoff.Length);
+                context.Diagnostics.AsyncInfrastructureFramesCollapsed += handoff.Length;
             }
         }
 
         /// <summary>
+        /// Collapses a completed V2 dispatch handoff that follows a logical V2 frame into one marker, then removes any
+        /// further handoffs into it. Stitching replaces the resumed call stack's own dispatch frames with its logical
+        /// frames, so no marker remains to anchor the handoff.
+        /// </summary>
+        private static bool CollapseLogicalAnchoredV2DispatchHandoffs(AsyncProfilerCallStackTransformState context, int start)
+        {
+            List<AsyncProfilerStitchedFrame> frames = context.Frames;
+            AsyncProfilerRuntimeSequenceMatch handoff =
+                context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.V2CompletedDispatchHandoff, start, frames.Count);
+            if (!handoff.IsMatch || frames[start].Context != null || !HasSameMachineryOwner(context, start, handoff.Length))
+            {
+                return false;
+            }
+
+            CollapseMachinerySpan(frames, start, handoff.Length);
+            context.Diagnostics.AsyncInfrastructureFramesCollapsed += handoff.Length;
+            RemoveV2CompletedDispatchHandoffs(context, start);
+            return true;
+        }
+
+        /// <summary>
         /// Folds the continuation hop of a completed task that resumed a V2 call stack directly from its completer
-        /// (RunContinuations plus an optional TrySetResult, TrySetException or TrySetCanceled step, and FinishStageTwo
-        /// for faulted or canceled tasks). The completer, such as a timer callback, stays visible. Next to the call
+        /// (RunContinuations plus an optional TrySetResult, TrySetException or TrySetCanceled step, including the
+        /// uninlined Task completion stages and V2 continuation-invoke frames of unoptimized code). The completer, such
+        /// as a timer callback, stays visible. Next to the call
         /// stack's rootmost marker the hop is removed into the marker; next to a logical V2 frame it becomes one marker.
+        /// Next to a logical V2 frame, a completed dispatch handoff (the hop followed by the completed task's V2 dispatch
+        /// pair) also becomes one marker.
         /// Like the dispatch handoff, the hop runs after the call stack ended, so its frames belong to no call stack.
         /// </summary>
         private static void CollapseV2CompletedTaskContinuationHops(AsyncProfilerCallStackTransformState context)
@@ -141,6 +172,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 }
 
                 int start = anchor + 1;
+                if (!marker && CollapseLogicalAnchoredV2DispatchHandoffs(context, start))
+                {
+                    anchor = start;
+                    continue;
+                }
+
                 AsyncProfilerRuntimeSequenceMatch hop =
                     context.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.V2CompletedTaskContinuationHop, start, frames.Count);
                 // The completer must be resolved runtime code with the hop's owner; an application, foreign or

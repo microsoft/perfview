@@ -771,16 +771,30 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         }
 
         /// <summary>
-        /// Matches RunContinuations followed by TrySetResult in leaf-to-root order.
+        /// Matches RunContinuations followed by TrySetResult in leaf-to-root order. Unoptimized code leaves up to
+        /// <see cref="MaxTaskCompletionInteriorFrames"/> Task-internal completion stages between them; optimized code
+        /// inlines them. Any other frame between the two stops the match.
         /// Overrides may recognize a longer sequence; completion chains and V2 handoffs reuse its length.
         /// </summary>
         protected virtual AsyncProfilerRuntimeSequenceMatch MatchTaskCompletion(
-            AsyncProfilerCallStackTransformState context, int start, int end) =>
-            end - start >= 2 &&
-            IsHelperFrame(context.Frames[start], RuntimeFrameKind.TaskContinuations) &&
-            IsHelperFrame(context.Frames[start + 1], RuntimeFrameKind.TaskResult)
-                ? AsyncProfilerRuntimeSequenceMatch.Match(2)
+            AsyncProfilerCallStackTransformState context, int start, int end)
+        {
+            if (end - start < 2 || !IsHelperFrame(context.Frames[start], RuntimeFrameKind.TaskContinuations))
+            {
+                return default;
+            }
+
+            int result = start + 1;
+            while (result < end && result - start - 1 < MaxTaskCompletionInteriorFrames &&
+                IsTaskCompletionInteriorFrame(context, result))
+            {
+                result++;
+            }
+
+            return result < end && IsHelperFrame(context.Frames[result], RuntimeFrameKind.TaskResult)
+                ? AsyncProfilerRuntimeSequenceMatch.Match(result - start + 1)
                 : default;
+        }
 
         /// <summary>Matches a completion sequence followed by TaskCompletionSource.SetResult.</summary>
         protected virtual AsyncProfilerRuntimeSequenceMatch MatchTaskCompletionChain(
@@ -858,8 +872,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         /// <summary>
         /// Matches the task continuation hop that resumed a V2 call stack, when its caller is not another V2 dispatch:
-        /// RunContinuations, then an optional TrySetResult, TrySetException or TrySetCanceled step. A faulted or canceled
-        /// step may run its continuations through FinishStageTwo. The completer that called the hop is not matched.
+        /// RunContinuations, then an optional TrySetResult, TrySetException or TrySetCanceled step (see
+        /// <see cref="GetTaskContinuationHopLength"/>). The completer that called the hop is not matched.
         /// </summary>
         protected virtual AsyncProfilerRuntimeSequenceMatch MatchV2CompletedTaskContinuationHop(
             AsyncProfilerCallStackTransformState context, int start, int end)
@@ -871,26 +885,101 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         }
 
         /// <summary>
-        /// Returns the length of RunContinuations plus its optional completion step at <paramref name="start"/>, or 0.
-        /// FinishStageTwo is accepted only between RunContinuations and a faulted or canceled step.
+        /// Returns the length of the task continuation hop at <paramref name="start"/>, or 0: up to
+        /// <see cref="MaxV2TaskContinuationBridgeFrames"/> V2 continuation-invoke frames, RunContinuations, then an
+        /// optional TrySetResult, TrySetException or TrySetCanceled step. Task frames between RunContinuations and the
+        /// step are included only when the step is found (see <see cref="FindTaskCompletionStep"/>).
         /// </summary>
         private static int GetTaskContinuationHopLength(AsyncProfilerCallStackTransformState context, int start, int end)
         {
-            if (end - start < 1 || !IsHelperFrame(context.Frames[start], RuntimeFrameKind.TaskContinuations))
+            int continuations = start;
+            while (continuations < end && continuations - start < MaxV2TaskContinuationBridgeFrames &&
+                IsV2TaskContinuationBridgeFrame(context, continuations))
+            {
+                continuations++;
+            }
+
+            if (continuations >= end || !IsHelperFrame(context.Frames[continuations], RuntimeFrameKind.TaskContinuations))
             {
                 return 0;
             }
 
-            int step = start + 1;
-            if (step + 1 < end && IsTaskFrame(context, step, RuntimeNames.Task.FinishStageTwo) &&
-                (IsTaskFrame(context, step + 1, RuntimeNames.Task.TrySetException) ||
-                 IsTaskFrame(context, step + 1, RuntimeNames.Task.TrySetCanceled)))
+            int step = FindTaskCompletionStep(context, continuations, end);
+            return (step >= 0 ? step : continuations) - start + 1;
+        }
+
+        /// <summary>
+        /// Returns the index of the completion step that ran the continuations at <paramref name="continuations"/>, or -1.
+        /// Optimized code calls RunContinuations directly from the step; unoptimized code leaves the Task-internal
+        /// completion stages between them. Up to <see cref="MaxTaskCompletionInteriorFrames"/> such frames are accepted,
+        /// matched by declaring type so renamed or added stages still match. Any other frame stops the match and leaves
+        /// every frame visible.
+        /// </summary>
+        private static int FindTaskCompletionStep(AsyncProfilerCallStackTransformState context, int continuations, int end)
+        {
+            for (int i = continuations + 1; i < end && i <= continuations + 1 + MaxTaskCompletionInteriorFrames; i++)
             {
-                return 3;
+                if (IsV2TaskCompletionStep(context, i))
+                {
+                    return i;
+                }
+
+                if (!IsTaskCompletionInteriorFrame(context, i))
+                {
+                    return -1;
+                }
             }
 
-            return step < end && IsV2TaskCompletionStep(context, step) ? 2 : 1;
+            return -1;
         }
+
+        /// <summary>
+        /// Checks for an unclassified Task or Task&lt;T&gt; frame that is not itself a continuation or completion anchor.
+        /// </summary>
+        private static bool IsTaskCompletionInteriorFrame(AsyncProfilerCallStackTransformState context, int index)
+        {
+            if (!IsUnclassifiedRuntimeFrame(context, index))
+            {
+                return false;
+            }
+
+            string name = GetFrameName(context, index);
+            string method = GetBareMethodName(name);
+            return IsTaskMethod(name, method) &&
+                method != RuntimeNames.Task.TrySetCanceled &&
+                method != RuntimeNames.Task.TrySetException &&
+                method != RuntimeNames.Task.TrySetResult &&
+                method != RuntimeNames.Task.RunContinuations;
+        }
+
+        /// <summary>
+        /// Checks for an unclassified frame on the V2 task or task-continuation type that invokes a completed task's
+        /// continuations; optimized code inlines these. The task's dispatch loop is excluded.
+        /// </summary>
+        private static bool IsV2TaskContinuationBridgeFrame(AsyncProfilerCallStackTransformState context, int index)
+        {
+            if (!IsUnclassifiedRuntimeFrame(context, index) ||
+                context.ClassifyBoundary(context.Frames[index].CodeAddress).Kind != AsyncProfilerCallStackStitchBoundaryKind.None)
+            {
+                return false;
+            }
+
+            string name = GetFrameName(context, index);
+            string method = GetBareMethodName(name);
+            return IsMethodOnType(name, RuntimeNames.AsyncHelpers.RuntimeAsyncTaskType, method) ||
+                IsMethodOnType(name, RuntimeNames.RuntimeAsyncTaskContinuation.Type, method);
+        }
+
+        private static bool IsUnclassifiedRuntimeFrame(AsyncProfilerCallStackTransformState context, int index)
+        {
+            AsyncProfilerStitchedFrame frame = context.Frames[index];
+            return context.TraceLog != null && frame.Origin == AsyncProfilerStitchedFrameOrigin.Sync &&
+                frame.CodeAddress != CodeAddressIndex.Invalid && !frame.SyncClassification.IsRecognized;
+        }
+
+        // Limits for frames that unoptimized code leaves inside a task continuation hop; optimized code inlines them.
+        private const int MaxTaskCompletionInteriorFrames = 6;
+        private const int MaxV2TaskContinuationBridgeFrames = 3;
 
         /// <summary>Matches Task or value-task-source completion with optional intervening runtime frames.</summary>
         protected virtual AsyncProfilerRuntimeSequenceMatch MatchOptionalTaskCompletion(

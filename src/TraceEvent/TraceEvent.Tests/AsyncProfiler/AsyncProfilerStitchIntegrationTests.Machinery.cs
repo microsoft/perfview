@@ -539,6 +539,28 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public void TaskCompletion_AcceptsTaskCompletionStagesWithoutRuntimeInteriors()
+        {
+            StitchScenario scenario = CreateOptionalAsyncInfrastructureScenario("task-result-stages", false, cleanup: false);
+            scenario.AssertTransformContext = context =>
+            {
+                var frames = context.Frames.ToList();
+                var state = CreateOptionalInfrastructureTransformState(context, frames);
+                int end = frames.FindIndex(frame => frame.Origin == AsyncProfilerStitchedFrameOrigin.AsyncCurrent);
+                AsyncProfilerRuntimeSequenceMatch match =
+                    state.MatchRuntimeSequence(AsyncProfilerRuntimeSequenceKind.TaskCompletion, 1, end);
+                Assert.True(match.IsMatch);
+                Assert.Equal(end - 1, match.Length);
+            };
+            scenario.AssertProductionStitch();
+
+            scenario = CreateOptionalAsyncInfrastructureScenario("task-result-stages", false);
+            scenario.AssertTransformContext = context => Assert.Single(context.Frames.Where(frame =>
+                frame.Presentation == AsyncProfilerStitchedFramePresentation.AsyncInfrastructureFrames));
+            scenario.AssertProductionStitch();
+        }
+
+        [Fact]
         public void OptionalAsyncInfrastructure_DoesNotUseValueTaskSourceCompletionForATaskCompletionChain()
         {
             StitchScenario scenario = CreateOptionalAsyncInfrastructureScenario("value-result", false, cleanup: false);
@@ -1087,6 +1109,7 @@ namespace TraceEventTests
         {
             Frame run = Frame.CoreLib("System.Threading.Tasks.Task.RunContinuations(System.Object)", "Task.RunContinuations");
             Frame finish = Frame.CoreLib("System.Threading.Tasks.Task.FinishContinuations()", "Task.FinishContinuations");
+            Frame interior = Frame.CoreLib("System.Threading.Tasks.TaskCompletionInterior.Run()", "Interior.Run");
             Frame result = Frame.CoreLib("System.Threading.Tasks.Task`1[System.Int64].TrySetResult(!0)", "Task.TrySetResult");
             Frame fault = Frame.CoreLib("System.Threading.Tasks.Task.TrySetException(System.Object)", "Task.TrySetException");
             Frame cancel = Frame.CoreLib("System.Threading.Tasks.Task.TrySetCanceled()", "Task.TrySetCanceled");
@@ -1101,10 +1124,13 @@ namespace TraceEventTests
             switch (layout)
             {
                 case "task-result":
+                    prefix = new[] { run, interior, result };
+                    break;
+                case "task-result-stages":
                     prefix = new[] { run, finish, result };
                     break;
                 case "task-chain":
-                    prefix = new[] { run, finish, result,
+                    prefix = new[] { run, interior, result,
                         Frame.CoreLib("System.Threading.Tasks.TaskCompletionSource`1[System.Int64].SetResult(!0)", "Source.SetResult") };
                     break;
                 case "fault":
