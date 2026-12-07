@@ -166,6 +166,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             SortedDictionary<int, OpcodeInfo> providerOpcodes = new SortedDictionary<int, OpcodeInfo>();
             // In a valid manifest, the template ids used so far, so that different layouts get different ids.
             HashSet<string> templateNames = new HashSet<string>();
+            // The event symbols used so far, and the id of the event that has each.
+            Dictionary<string, int> symbolNames = new Dictionary<string, int>();
             // Templates: KEY is the rendered XML content of the template fields, VALUE is the template name
             Dictionary<string, string> templateIntern = new Dictionary<string, string>(8);
 
@@ -489,7 +491,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                                 // Ensure uniqueness of the event name
                                 int eventNumForName;
-                                if (eventNames.TryGetValue(eventName, out eventNumForName) && eventNumForName != eventInfo->EventDescriptor.Id)
+                                // (A valid manifest does this below, for every name.)
+                                if (!validManifest && eventNames.TryGetValue(eventName, out eventNumForName) && eventNumForName != eventInfo->EventDescriptor.Id)
                                 {
                                     eventName = eventName + eventInfo->EventDescriptor.Id.ToString();
                                 }
@@ -510,27 +513,30 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 eventName = MakeLegalSymbol(eventName);
                             }
 
-                            // In a valid manifest, a name another event already has (e.g. a task named Event_2 and an event
-                            // with id 2 and no task) gets the event id, whichever way the names were made.
-                            int otherEventForName;
-                            while (validManifest && eventNames.TryGetValue(eventName, out otherEventForName) && otherEventForName != eventInfo->EventDescriptor.Id)
+                            // In a valid manifest, event names and symbols are unique.  A name or symbol another event has (e.g.
+                            // a task named Event_2 and an event with id 2 and no task, or Foo_V1 with version 0 and Foo with
+                            // version 1) gets the event id.  A symbol an event with the same id has (an Event Log-era event in
+                            // the same task) gets the message id.  The version stays last (e.g. Foo6_V1).
+                            string versionSuffix = versionInName ? "_V" + eventInfo->EventDescriptor.Version : "";
+                            int otherEventId;
+                            while (validManifest &&
+                                ((eventNames.TryGetValue(eventName, out otherEventId) && otherEventId != eventInfo->EventDescriptor.Id) ||
+                                 symbolNames.TryGetValue(eventName + versionSuffix, out otherEventId)))
                             {
-                                eventName = eventName + "_" + eventInfo->EventDescriptor.Id.ToString();
+                                eventName = otherEventId != eventInfo->EventDescriptor.Id
+                                    ? AppendEventId(eventName, eventInfo->EventDescriptor.Id)
+                                    : eventName + "_0x" + messageId.ToString("X8");
                             }
 
                             eventNames[eventName] = eventInfo->EventDescriptor.Id;
+                            string symbolName = eventName + versionSuffix;
+                            symbolNames[symbolName] = eventInfo->EventDescriptor.Id;
 
                             // Get task information
                             TaskInfo taskInfo;
                             if (!tasks.TryGetValue(eventInfo->EventDescriptor.Task, out taskInfo))
                             {
                                 tasks[eventInfo->EventDescriptor.Task] = taskInfo = new TaskInfo() { Name = taskName, Message = taskMessage };
-                            }
-
-                            var symbolName = eventName;
-                            if (versionInName)
-                            {
-                                symbolName += "_V" + eventInfo->EventDescriptor.Version;
                             }
 
                             // Compute opcode attribute and register non-reserved opcodes with task
@@ -1264,6 +1270,15 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 }
             }
             return ret;
+        }
+
+        /// <summary>
+        /// Returns 'name' followed by the event id, with an underscore between them if 'name' ends in a digit (e.g. Foo6
+        /// and Event_2_2).
+        /// </summary>
+        private static string AppendEventId(string name, int id)
+        {
+            return name + (name.Length != 0 && char.IsDigit(name[name.Length - 1]) ? "_" : "") + id.ToString();
         }
 
         /// <summary>
