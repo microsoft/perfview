@@ -864,7 +864,16 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     return IntPtr.Zero;
                 }
 
-                return EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
+                IntPtr publisherMetadata = EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
+                if (publisherMetadata != IntPtr.Zero && GetPublisherGuid(publisherMetadata) != providerGuid)
+                {
+                    // The name was looked up when this process first enumerated the providers, so it may now belong to
+                    // another publisher.
+                    EvtClose(publisherMetadata);
+                    return IntPtr.Zero;
+                }
+
+                return publisherMetadata;
             }
             catch (DllNotFoundException)
             {
@@ -874,6 +883,24 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             {
                 return IntPtr.Zero;
             }
+        }
+
+        // The GUID of a publisher metadata handle, or Guid.Empty if it cannot be read.
+        private static Guid GetPublisherGuid(IntPtr publisherMetadata)
+        {
+            // EVT_VARIANT (EvtVarTypeGuid: the value is a pointer to the GUID, which follows it in the buffer).
+            const int EvtVariantSize = 16;
+            const int EvtVarTypeGuid = 15;
+            const int BufferSize = EvtVariantSize + 16;
+            byte* buffer = stackalloc byte[BufferSize];
+            int used;
+            if (!EvtGetPublisherMetadataProperty(publisherMetadata, PublisherMetadataPublisherGuid, 0, BufferSize, buffer, out used) ||
+                *(int*)(buffer + 12) != EvtVarTypeGuid)
+            {
+                return Guid.Empty;
+            }
+
+            return **(Guid**)buffer;
         }
 
         // Borrowed from Core CLR System.Globalization.CultureInfo
@@ -1992,6 +2019,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         private const ulong WINEVENT_KEYWORD_EVENTLOG_CLASSIC = 0x80000000000000;
 
         // EVT_PUBLISHER_METADATA_PROPERTY_ID (winevt.h)
+        private const int PublisherMetadataPublisherGuid = 0;
         private const int PublisherMetadataChannelReferences = 6;
         private const int PublisherMetadataChannelReferencePath = 7;
         private const int PublisherMetadataChannelReferenceID = 9;
