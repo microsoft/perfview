@@ -154,16 +154,18 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
             int status;
 
+            // On success TDH sets the size to the bytes it filled, which bounds every read of the buffer.
+            int enumSize;
             for (; ; )
             {
-                int size = buffer.Length;
-                status = TdhEnumerateManifestProviderEvents(eventRecord.EventHeader.ProviderId, buffer, ref size);
-                if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
+                enumSize = buffer.Length;
+                status = TdhEnumerateManifestProviderEvents(eventRecord.EventHeader.ProviderId, buffer, ref enumSize);
+                if (status != 122 || 2_000_000 < enumSize) // 122 == Insufficient buffer keep it under 2Meg
                 {
                     break;
                 }
 
-                buffer = new byte[size];
+                buffer = new byte[enumSize];
             }
 
             try
@@ -173,6 +175,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     const int NumberOfEventsOffset = 0;
                     const int FirstDescriptorOffset = 8;
                     int eventCount = BitConverter.ToInt32(buffer, NumberOfEventsOffset);
+                    // A count whose descriptors do not fit in the bytes TDH filled is treated as no events.
+                    if (eventCount < 0 || FirstDescriptorOffset + (long)eventCount * sizeof(EVENT_DESCRIPTOR) > Math.Min(enumSize, buffer.Length))
+                    {
+                        eventCount = 0;
+                    }
                     var descriptors = new EVENT_DESCRIPTOR[eventCount];
                     fixed (EVENT_DESCRIPTOR* pDescriptors = descriptors)
                     {
@@ -197,28 +204,30 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     // The descriptors are grouped by version, so each of those versions is read once, when the loop reaches it.
                     var versionEventInfos = new Dictionary<EVENT_DESCRIPTOR, IntPtr>();
                     int loadedVersion = -1;
+                    int versionFilledSize = 0;      // The bytes of versionBuffer that TdhGetAllEventsInformation filled.
 
                     foreach (var descriptor in descriptors)
                     {
                         if (descriptor.Version != loadedVersion && classicVersions.Contains(descriptor.Version))
                         {
                             loadedVersion = descriptor.Version;
-                            GetAllEventsInformation(providerGuid, descriptor.Version, ref versionBuffer, ref versionBufferSize, versionEventInfos);
+                            versionFilledSize = GetAllEventsInformation(providerGuid, descriptor.Version, ref versionBuffer, ref versionBufferSize, versionEventInfos);
                         }
 
                         IntPtr versionEventInfo;
+                        int manifestFilledSize = 0;     // The bytes of buffer that TdhGetManifestEventInformation filled.
                         if (!versionEventInfos.TryGetValue(descriptor, out versionEventInfo))
                         {
                             for (; ; )
                             {
-                                int size = buffer.Length;
-                                status = TdhGetManifestEventInformation(eventRecord.EventHeader.ProviderId, descriptor, buffer, ref size);
-                                if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
+                                manifestFilledSize = buffer.Length;
+                                status = TdhGetManifestEventInformation(eventRecord.EventHeader.ProviderId, descriptor, buffer, ref manifestFilledSize);
+                                if (status != 122 || 2_000_000 < manifestFilledSize) // 122 == Insufficient buffer keep it under 2Meg
                                 {
                                     break;
                                 }
 
-                                buffer = new byte[size];
+                                buffer = new byte[manifestFilledSize];
                             }
 
                             if (status != 0)
@@ -230,13 +239,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         fixed (byte* manifestEventInfoBuff = buffer)
                         {
                             byte* eventInfoBuff = versionEventInfo != IntPtr.Zero ? (byte*)versionEventInfo : manifestEventInfoBuff;
-                            // The bytes from eventInfoBuff to the end of the buffer holding it.  TdhGetAllEventsInformation's
-                            // pointers are read from the buffer itself, so one outside versionBuffer gets 0.
-                            int eventInfoLength = buffer.Length;
+                            // The bytes from eventInfoBuff to the end of what TDH filled.  TdhGetAllEventsInformation's
+                            // pointers are read from the buffer itself, so one outside the filled bytes gets 0.
+                            int eventInfoLength = Math.Min(manifestFilledSize, buffer.Length);
                             if (versionEventInfo != IntPtr.Zero)
                             {
                                 long versionOffset = eventInfoBuff - versionBuffer;
-                                eventInfoLength = 0 <= versionOffset && versionOffset <= versionBufferSize ? versionBufferSize - (int)versionOffset : 0;
+                                eventInfoLength = 0 <= versionOffset && versionOffset <= versionFilledSize ? versionFilledSize - (int)versionOffset : 0;
                             }
                             var eventInfo = (TRACE_EVENT_INFO*)eventInfoBuff;
                             if (!TdhEventParser.ValidateEventInfo(eventInfo, eventInfoLength))
@@ -276,10 +285,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                             // Compute opcode name
                             string opcodeName = "";
+                            bool hasOpcodeName = eventInfo->OpcodeNameOffset != 0;
                             if (eventInfo->EventDescriptor.Opcode != 0)
                             {
                                 string rawOpcodeName;
-                                if (TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->OpcodeNameOffset, eventInfoLength, out rawOpcodeName) && rawOpcodeName != null)
+                                hasOpcodeName = TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->OpcodeNameOffset, eventInfoLength, out rawOpcodeName) && rawOpcodeName != null;
+                                if (hasOpcodeName)
                                 {
                                     opcodeName = MakeLegalIdentifier(rawOpcodeName);
                                 }
@@ -294,7 +305,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             if (opcodeNames.TryGetValue(opcodeName, out opcodeNumForName) && opcodeNumForName != eventInfo->EventDescriptor.Opcode)
                             {
                                 // If we did not find a name, use 'opcode and the disambiguator
-                                if (eventInfo->OpcodeNameOffset == 0)
+                                if (!hasOpcodeName)
                                 {
                                     opcodeName = "opcode";
                                 }
@@ -802,11 +813,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// <summary>
         /// Reads every event of 'version' with TdhGetAllEventsInformation into 'buffer', which the caller owns and
         /// frees, allocating or growing it as needed. 'eventInfos' is refilled with each event's TRACE_EVENT_INFO,
-        /// keyed by descriptor; the infos point into 'buffer' and are valid until the next call. If the call fails,
-        /// or tdh.dll on this OS does not export it, 'eventInfos' is left empty and the caller falls back to
-        /// TdhGetManifestEventInformation.
+        /// keyed by descriptor; the infos point into 'buffer' and are valid until the next call. Returns the bytes of
+        /// 'buffer' that TDH filled. If the call fails, or tdh.dll on this OS does not export it, 'eventInfos' is left
+        /// empty, 0 is returned, and the caller falls back to TdhGetManifestEventInformation, as it also does for an
+        /// event whose TRACE_EVENT_INFO does not fit in the filled bytes.
         /// </summary>
-        private static void GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos)
+        private static int GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos)
         {
             eventInfos.Clear();
 
@@ -815,7 +827,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             eventRecord.EventHeader.ProviderId = providerGuid;
             eventRecord.EventHeader.Version = version;
 
-            int count, status;
+            int count, status, size;
             try
             {
                 for (; ; )
@@ -825,7 +837,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         buffer = (byte*)Marshal.AllocHGlobal(bufferSize);
                     }
 
-                    int size = bufferSize;
+                    size = bufferSize;
                     // pIndex is the position of the event whose Id matches the record's, not an offset to the first.
                     status = TdhGetAllEventsInformation(&eventRecord, IntPtr.Zero, out _, out count, buffer, ref size);
                     if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
@@ -841,20 +853,28 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             catch (EntryPointNotFoundException)
             {
                 // tdh.dll on this OS does not export TdhGetAllEventsInformation.
-                return;
+                return 0;
             }
 
-            if (status != 0)
+            // On success TDH sets 'size' to the bytes it filled, which bounds every read of the buffer.
+            size = Math.Min(size, bufferSize);
+            if (status != 0 || count < 0 || (long)count * sizeof(TRACE_EVENT_INFO*) > size)
             {
-                return;
+                return 0;
             }
 
             // The buffer starts with 'count' TRACE_EVENT_INFO pointers into itself.
             var versionEventInfos = (TRACE_EVENT_INFO**)buffer;
             for (int i = 0; i < count; i++)
             {
-                eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
+                long offset = (byte*)versionEventInfos[i] - buffer;
+                if (0 <= offset && offset <= size && TdhEventParser.ValidateEventInfo(versionEventInfos[i], size - (int)offset))
+                {
+                    eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
+                }
             }
+
+            return size;
         }
 
         private static string MakeLegalIdentifier(string name)
