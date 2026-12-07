@@ -1761,6 +1761,21 @@ namespace Microsoft.Diagnostics.Tracing.Session
         }
 
         /// <summary>
+        /// Enumerates the providers again, so that ProviderNameToGuid, ProviderGuidToName and ManifestProviderNames
+        /// include the providers registered since they were first enumerated.
+        /// </summary>
+        internal static void RefreshProviders()
+        {
+            lock (s_lock)
+            {
+                s_providerNames = null;
+                s_manifestProviderNames = null;
+                s_providersByName = null;
+                _ = ProviderNameToGuid;
+            }
+        }
+
+        /// <summary>
         /// For every provider registered on the system with a manifest, the name it is registered under with the
         /// manifest.
         /// </summary>
@@ -3033,13 +3048,22 @@ namespace Microsoft.Diagnostics.Tracing.Session
         /// with a manifest.
         /// This can differ from GetProviderName(Guid): Microsoft-Windows-RestartManager's manifest shares its GUID with
         /// the MOF provider RmClient_RestartManager, which GetProviderName(Guid) may return. It sees the providers that
-        /// were registered when they were first enumerated in this process.
+        /// were registered when they were last enumerated in this process: first use, or RefreshProviders.
         /// </summary>
         internal static string GetManifestProviderName(Guid providerGuid)
         {
             string name;
             TraceEventSession.ManifestProviderNames.TryGetValue(providerGuid, out name);
             return name;
+        }
+
+        /// <summary>
+        /// Enumerates the providers again, so that the lookups here include the providers registered since they were
+        /// last enumerated.
+        /// </summary>
+        internal static void RefreshProviders()
+        {
+            TraceEventSession.RefreshProviders();
         }
 
         /// <summary>

@@ -256,6 +256,30 @@ namespace TraceEventTests
         }
 
         /// <summary>
+        /// Test that a provider registered after the provider list was enumerated still gets its channels. The list is
+        /// enumerated once per process; here it is replaced by one without Microsoft-Windows-TaskScheduler, as it would
+        /// be had TaskScheduler's manifest been registered later.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_IncludesChannelsOfProviderRegisteredLater()
+        {
+            var providerGuid = new Guid("de7b24ea-73c8-4a09-985d-5bdadcfa9017");    // Microsoft-Windows-TaskScheduler
+            var field = typeof(TraceEventSession).GetField("s_manifestProviderNames",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert.NotNull(field);
+
+            var stale = new Dictionary<Guid, string>(TraceEventSession.ManifestProviderNames);
+            Assert.True(stale.Remove(providerGuid), "Expected TaskScheduler to be registered with a manifest");
+            field.SetValue(null, stale);
+            Assert.Null(TraceEventProviders.GetManifestProviderName(providerGuid));
+
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerGuid, ManifestGenerationOptions.IncludeChannels);
+
+            Assert.Contains("name=\"Microsoft-Windows-TaskScheduler/Operational\"", manifest);
+            Assert.Equal("Microsoft-Windows-TaskScheduler", TraceEventProviders.GetManifestProviderName(providerGuid));
+        }
+
+        /// <summary>
         /// Test that the Event Log publisher is found by the provider's manifest name. TDH also lists
         /// Microsoft-Windows-RestartManager's GUID as the MOF provider RmClient_RestartManager, which
         /// EvtOpenPublisherMetadata cannot open, so using that name would silently lose its channels.

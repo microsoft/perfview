@@ -166,9 +166,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             List<KeyValuePair<string, string>> eventLocalizations = new List<KeyValuePair<string, string>>();
 
             // Event Log channels, keyed by the channel value in the event descriptors (null if not requested or not an
-            // Event Log publisher)
-            SortedDictionary<byte, ChannelInfo> channels = (options & ManifestGenerationOptions.IncludeChannels) != 0
-                ? GetEventLogChannels(providerGuid) : null;
+            // Event Log publisher). Read at the first event, once TDH has shown that the provider has a manifest.
+            SortedDictionary<byte, ChannelInfo> channels = null;
 
             // Track emitted string IDs to prevent duplicates in the stringTable
             HashSet<string> emittedStringIds = new HashSet<string>();
@@ -293,6 +292,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 else
                                 {
                                     providerName = "provider(" + eventInfo->ProviderGuid.ToString() + ")";
+                                }
+
+                                if ((options & ManifestGenerationOptions.IncludeChannels) != 0)
+                                {
+                                    RefreshProvidersIfMissing(providerGuid);
+                                    channels = GetEventLogChannels(providerGuid);
                                 }
                             }
 
@@ -1006,6 +1011,35 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
 
             return sb?.ToString() ?? s;
+        }
+
+        /// <summary>
+        /// Enumerates the providers again if 'providerGuid', whose manifest TDH has, is missing from the provider list,
+        /// which is enumerated once per process and so misses providers registered since. Done at most once per provider.
+        /// </summary>
+        private static void RefreshProvidersIfMissing(Guid providerGuid)
+        {
+            try
+            {
+                if (TraceEventProviders.GetManifestProviderName(providerGuid) != null)
+                {
+                    return;
+                }
+
+                lock (s_refreshedProviders)
+                {
+                    if (!s_refreshedProviders.Add(providerGuid))
+                    {
+                        return;
+                    }
+                }
+
+                TraceEventProviders.RefreshProviders();
+            }
+            catch (Exception)
+            {
+                // TdhEnumerateProviders failed (it throws, not returns); OpenEventLogPublisher then finds no publisher.
+            }
         }
 
         /// <summary>
@@ -2017,6 +2051,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
         // win:EventlogClassic in winmeta.xml: events that keep their Event Log (ReportEvent) message ids.
         private const ulong WINEVENT_KEYWORD_EVENTLOG_CLASSIC = 0x80000000000000;
+
+        // Providers that RefreshProvidersIfMissing has enumerated the providers again for.
+        private static readonly HashSet<Guid> s_refreshedProviders = new HashSet<Guid>();
 
         // EVT_PUBLISHER_METADATA_PROPERTY_ID (winevt.h)
         private const int PublisherMetadataPublisherGuid = 0;
