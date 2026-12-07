@@ -203,10 +203,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         continue;
                     }
 
-                    // In a valid manifest, a keyword without a name gets the name GetKeywordStr gives keywords the
-                    // provider does not name.
+                    // In a valid manifest, a keyword without a name is named below.
                     keywords[keywordItem.Value] = validManifest && keywordItem.Name.Length == 0
-                        ? "keyword_" + keywordItem.Value.ToString("x")
+                        ? null
                         : MakeLegalIdentifier(keywordItem.Name);
 
                     // TDH appends a space to the message.
@@ -214,6 +213,29 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     if (validManifest && keywordMessage.Length != 0)
                     {
                         keywordMessages[keywordItem.Value] = keywordMessage;
+                    }
+                }
+            }
+
+            // In a valid manifest, keyword names are unique.  The provider's names are taken first, then a keyword
+            // without a name gets the name GetKeywordStr gives keywords the provider does not declare (keyword_<mask>).
+            HashSet<string> keywordNameSet = null;
+            if (validManifest)
+            {
+                keywordNameSet = new HashSet<string>();
+                var masks = new List<ulong>(keywords.Keys);
+                foreach (var mask in masks)
+                {
+                    if (keywords[mask] != null)
+                    {
+                        keywords[mask] = MakeUniqueKeywordName(keywords[mask], mask, keywordNameSet);
+                    }
+                }
+                foreach (var mask in masks)
+                {
+                    if (keywords[mask] == null)
+                    {
+                        keywords[mask] = MakeUniqueKeywordName("keyword_" + mask.ToString("x"), mask, keywordNameSet);
                     }
                 }
             }
@@ -429,7 +451,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     opcodeName = "opcode";
                                 }
 
-                                opcodeName = opcodeName + "_" + eventInfo->EventDescriptor.Task.ToString() + "_" + eventInfo->EventDescriptor.Opcode.ToString();
+                                // A provider-level opcode is declared once for all tasks, so its name is made with task 0.
+                                int taskForName = providerLevelOpcode ? 0 : eventInfo->EventDescriptor.Task;
+                                opcodeName = opcodeName + "_" + taskForName.ToString() + "_" + eventInfo->EventDescriptor.Opcode.ToString();
                             }
                             opcodeNames[opcodeName] = eventInfo->EventDescriptor.Opcode;
 
@@ -539,9 +563,16 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                         opcodes = taskInfo.Opcodes = new SortedDictionary<int, OpcodeInfo>();
                                     }
 
-                                    if (!opcodes.ContainsKey(eventInfo->EventDescriptor.Opcode))
+                                    OpcodeInfo declaredOpcode;
+                                    if (!opcodes.TryGetValue(eventInfo->EventDescriptor.Opcode, out declaredOpcode))
                                     {
                                         opcodes[eventInfo->EventDescriptor.Opcode] = new OpcodeInfo() { Name = opcodeId, Message = opcodeMessage };
+                                    }
+                                    else if (validManifest)
+                                    {
+                                        // The opcode is declared once, so every event that uses it refers to it by that
+                                        // declaration's name.
+                                        opcodeId = declaredOpcode.Name;
                                     }
                                 }
                             }
@@ -554,7 +585,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 level = "win:" + asLevel;
                             }
 
-                            var keywordStr = GetKeywordStr(keywords, (ulong)eventInfo->EventDescriptor.Keyword);
+                            var keywordStr = GetKeywordStr(keywords, (ulong)eventInfo->EventDescriptor.Keyword, keywordNameSet);
                             if (messageIdValue)
                             {
                                 // The manifest compiler takes a 32-bit event value as a message id only with this keyword.
@@ -1201,7 +1232,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// Generates a space separated list of set of keywords 'keywordSet' using the table 'keywords'
         /// It will generate new keyword names if needed and add them to 'keywords' if they are not present.  
         /// </summary>
-        private static string GetKeywordStr(SortedDictionary<ulong, string> keywords, ulong keywordSet)
+        /// <param name="keywords">The keyword names, keyed by mask.</param>
+        /// <param name="keywordSet">The keywords to list.</param>
+        /// <param name="keywordNames">If not null, the names used so far, which a new name must not repeat.</param>
+        private static string GetKeywordStr(SortedDictionary<ulong, string> keywords, ulong keywordSet, HashSet<string> keywordNames)
         {
             var ret = "";
             // TODO FIX NOW  what should we be doing here?   I do want pass along channel information
@@ -1215,6 +1249,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     if (!keywords.TryGetValue(keyword, out keywordStr))
                     {
                         keywordStr = "keyword_" + keyword.ToString("x");
+                        if (keywordNames != null)
+                        {
+                            keywordStr = MakeUniqueKeywordName(keywordStr, keyword, keywordNames);
+                        }
                         keywords[keyword] = keywordStr;
                     }
                     if (ret.Length != 0)
@@ -1226,6 +1264,18 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 }
             }
             return ret;
+        }
+
+        /// <summary>
+        /// Returns 'name', or if 'names' already has it, 'name' followed by the keyword's mask, and adds it to 'names'.
+        /// </summary>
+        private static string MakeUniqueKeywordName(string name, ulong mask, HashSet<string> names)
+        {
+            while (!names.Add(name))
+            {
+                name = name + "_" + mask.ToString("x");
+            }
+            return name;
         }
 
 
