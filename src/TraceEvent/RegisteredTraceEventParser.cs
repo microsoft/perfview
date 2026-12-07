@@ -155,6 +155,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // We keep events of a given event number together in the output (pre-rendered XML fragments)
             string providerName = null;
             SortedDictionary<int, List<string>> events = new SortedDictionary<int, List<string>>();
+            // Versions that IncludeNonContiguousVersions looked for but could not read: KEY is the version, VALUE is the
+            // TdhGetAllEventsInformation status
+            List<KeyValuePair<int, int>> unreadVersions = new List<KeyValuePair<int, int>>();
             // We keep tasks separated by task ID
             SortedDictionary<int, TaskInfo> tasks = new SortedDictionary<int, TaskInfo>();
             // Templates: KEY is the rendered XML content of the template fields, VALUE is the template name
@@ -278,7 +281,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             }
 
                             reportedDescriptors.Clear();
-                            GetAllEventsInformation(providerGuid, (byte)version, ref versionBuffer, ref versionBufferSize, versionEventInfos, reportedDescriptors);
+                            int versionStatus = GetAllEventsInformation(providerGuid, (byte)version, ref versionBuffer, ref versionBufferSize, versionEventInfos, reportedDescriptors);
+                            if (versionStatus != 0 && versionStatus != ERROR_NOT_FOUND)
+                            {
+                                // The version may have events, and they are not enumerated, so they cannot be read one by
+                                // one either. Say so in the manifest rather than silently leave them out.
+                                unreadVersions.Add(new KeyValuePair<int, int>(version, versionStatus));
+                            }
                             foreach (var reportedDescriptor in reportedDescriptors)
                             {
                                 // Only this version's events; any other version is either enumerated or read on its own.
@@ -776,6 +785,15 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         writer.WriteRaw(eventXml);
                     }
                 }
+                if (unreadVersions.Count > 0)
+                {
+                    var unread = new StringBuilder(" The events of these versions could not be read (TdhGetAllEventsInformation status):");
+                    foreach (var unreadVersion in unreadVersions)
+                    {
+                        unread.Append(' ').Append(unreadVersion.Key).Append(" (").Append(unreadVersion.Value).Append(')');
+                    }
+                    writer.WriteComment(unread.Append(' ').ToString());
+                }
                 writer.WriteEndElement(); // events
 
                 // Templates
@@ -890,11 +908,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// Reads every event of 'version' with TdhGetAllEventsInformation into 'buffer', which the caller owns and
         /// frees, allocating or growing it as needed. 'eventInfos' is refilled with each event's TRACE_EVENT_INFO,
         /// keyed by descriptor; the infos point into 'buffer' and are valid until the next call. If 'reported' is given,
-        /// the descriptors are also appended to it in the order TDH returned them. If the call fails, or tdh.dll on this
-        /// OS does not export it, 'eventInfos' is left empty and the caller falls back to
+        /// the descriptors are also appended to it in the order TDH returned them. Returns TdhGetAllEventsInformation's
+        /// status: ERROR_NOT_FOUND if the version has no events, or ERROR_PROC_NOT_FOUND if tdh.dll on this OS does not
+        /// export it. If the call fails, 'eventInfos' is left empty and the caller falls back to
         /// TdhGetManifestEventInformation.
         /// </summary>
-        private static void GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos, List<EVENT_DESCRIPTOR> reported = null)
+        private static int GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos, List<EVENT_DESCRIPTOR> reported = null)
         {
             eventInfos.Clear();
 
@@ -929,12 +948,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             catch (EntryPointNotFoundException)
             {
                 // tdh.dll on this OS does not export TdhGetAllEventsInformation.
-                return;
+                return ERROR_PROC_NOT_FOUND;
             }
 
             if (status != 0)
             {
-                return;
+                return status;
             }
 
             // The buffer starts with 'count' TRACE_EVENT_INFO pointers into itself.
@@ -944,6 +963,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
                 reported?.Add(versionEventInfos[i]->EventDescriptor);
             }
+            return status;
         }
 
         /// <summary>
@@ -2008,6 +2028,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
         // TdhEnumerateManifestProviderEvents: no events found (winerror.h).
         private const int ERROR_EMPTY = 4306;
+
+        // TdhGetAllEventsInformation: the version has no events (winerror.h).
+        private const int ERROR_NOT_FOUND = 1168;
+
+        // GetAllEventsInformation: tdh.dll does not export TdhGetAllEventsInformation (winerror.h).
+        private const int ERROR_PROC_NOT_FOUND = 127;
 
         // EVT_EVENT_METADATA_PROPERTY_ID (winevt.h)
         private const int EventMetadataEventID = 0;
