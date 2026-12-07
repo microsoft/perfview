@@ -450,6 +450,32 @@ namespace TraceEventTests
             }
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public unsafe void EmbeddedTdhMetadataParser_ReadsMapNameOnlyWithoutCustomSchema(bool hasCustomSchema)
+        {
+            // A custom schema property keeps CustomSchemaOffset where other properties keep MapNameOffset.  Point that
+            // slot at a valid string so that reading it as a map name would succeed.
+            byte[] buffer = CreateSinglePropertyEventInfoBuffer();
+            fixed (byte* eventInfoBuffer = buffer)
+            {
+                var eventInfo = (RegisteredTraceEventParser.TRACE_EVENT_INFO*)eventInfoBuffer;
+                RegisteredTraceEventParser.EVENT_PROPERTY_INFO* propertyInfo = &eventInfo->EventPropertyInfoArray;
+                propertyInfo->MapNameOffset = eventInfo->TaskNameOffset;
+                if (hasCustomSchema)
+                {
+                    propertyInfo->Flags = RegisteredTraceEventParser.PROPERTY_FLAGS.HasCustomSchema;
+                }
+
+                DynamicTraceEventData template = new RegisteredTraceEventParser.TdhEventParser(
+                    eventInfoBuffer, buffer.Length, null, null).ParseEventMetaData();
+
+                Assert.NotNull(template);
+                Assert.Equal(!hasCustomSchema, template.payloadFetches[0].LazyMap != null);
+            }
+        }
+
         [Fact]
         public unsafe void EmbeddedTdhMetadataParser_CapturesFormatHintFromOutType()
         {
