@@ -878,6 +878,7 @@ namespace TraceEventTests
             const int EvtEventMetadataEventMessageID = 7;
             const int EvtFormatMessageId = 8;
             const int ErrorInsufficientBuffer = 122;
+            const int ErrorNoMoreItems = 259;
             const uint NoMessage = 0xFFFFFFFF;
 
             var events = new Dictionary<string, EventLogEvent>();
@@ -889,9 +890,17 @@ namespace TraceEventTests
                 enumerator = EvtOpenEventMetadataEnum(publisher, 0);
                 Assert.True(enumerator != IntPtr.Zero, $"EvtOpenEventMetadataEnum failed: {Marshal.GetLastWin32Error()}");
 
-                IntPtr eventMetadata;
-                while ((eventMetadata = EvtNextEventMetadata(enumerator, 0)) != IntPtr.Zero)
+                for (; ; )
                 {
+                    IntPtr eventMetadata = EvtNextEventMetadata(enumerator, 0);
+                    if (eventMetadata == IntPtr.Zero)
+                    {
+                        // Only ERROR_NO_MORE_ITEMS is the end; any other error would leave the events incomplete.
+                        int nextError = Marshal.GetLastWin32Error();
+                        Assert.True(nextError == ErrorNoMoreItems, $"EvtNextEventMetadata failed: {nextError}");
+                        break;
+                    }
+
                     try
                     {
                         uint id = GetEventMetadataUInt32(eventMetadata, EvtEventMetadataEventID);
