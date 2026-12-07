@@ -2639,9 +2639,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     }
                                     else
                                     {
-                                        // Without a name, TraceEvent.TaskName names the event EventID(<id>), or EventWriteString
-                                        // for event 0.  An empty name would give names such as "/Start".
-                                        taskName = null;
+                                        taskName = "";
                                         // This is sort of a hack but it allows people to use the symbol name as the task name
                                         // in a pinch.   
                                         string symbolName = reader.GetAttribute("symbol");
