@@ -239,15 +239,15 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 eventInfoLength = 0 <= versionOffset && versionOffset <= versionBufferSize ? versionBufferSize - (int)versionOffset : 0;
                             }
                             var eventInfo = (TRACE_EVENT_INFO*)eventInfoBuff;
+                            if (!TdhEventParser.ValidateEventInfo(eventInfo, eventInfoLength))
+                            {
+                                continue;
+                            }
                             EVENT_PROPERTY_INFO* propertyInfos = &eventInfo->EventPropertyInfoArray;
 
                             if (providerName == null)
                             {
-                                if (eventInfo->ProviderNameOffset != 0)
-                                {
-                                    providerName = new string((char*)(&eventInfoBuff[eventInfo->ProviderNameOffset]));
-                                }
-                                else
+                                if (!TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->ProviderNameOffset, eventInfoLength, out providerName) || providerName == null)
                                 {
                                     providerName = "provider(" + eventInfo->ProviderGuid.ToString() + ")";
                                 }
@@ -255,9 +255,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                             // Compute task name
                             string taskName = null;
-                            if (eventInfo->TaskNameOffset != 0)
+                            string rawTaskName;
+                            if (TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->TaskNameOffset, eventInfoLength, out rawTaskName) && rawTaskName != null)
                             {
-                                taskName = MakeLegalIdentifier((new string((char*)(&eventInfoBuff[eventInfo->TaskNameOffset]))));
+                                taskName = MakeLegalIdentifier(rawTaskName);
                             }
                             if (taskName == null)
                             {
@@ -277,9 +278,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             string opcodeName = "";
                             if (eventInfo->EventDescriptor.Opcode != 0)
                             {
-                                if (eventInfo->OpcodeNameOffset != 0)
+                                string rawOpcodeName;
+                                if (TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->OpcodeNameOffset, eventInfoLength, out rawOpcodeName) && rawOpcodeName != null)
                                 {
-                                    opcodeName = MakeLegalIdentifier((new string((char*)(&eventInfoBuff[eventInfo->OpcodeNameOffset]))));
+                                    opcodeName = MakeLegalIdentifier(rawOpcodeName);
                                 }
                                 else
                                 {
@@ -381,20 +383,28 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             {
                                 string[] propertyNames = new string[eventInfo->TopLevelPropertyCount];
                                 var templateSb = new StringBuilder();
+                                // A property whose name, count or length cannot be read leaves the event without a template.
+                                bool templateWritten = true;
                                 using (var tw = XmlWriter.Create(templateSb, fragmentSettings))
                                 {
                                     for (int j = 0; j < eventInfo->TopLevelPropertyCount; j++)
                                     {
                                         EVENT_PROPERTY_INFO* propertyInfo = &propertyInfos[j];
-                                        var propertyName = new string((char*)(&eventInfoBuff[propertyInfo->NameOffset]));
+                                        string propertyName;
+                                        if (!TdhEventParser.TryReadUnicodeString(eventInfoBuff, propertyInfo->NameOffset, eventInfoLength, out propertyName) || propertyName == null)
+                                        {
+                                            templateWritten = false;
+                                            break;
+                                        }
                                         propertyNames[j] = propertyName;
                                         string mapAttrib = null;
 
-                                        // Deal with any maps (bit fields or enumerations)
-                                        if (propertyInfo->MapNameOffset != 0)
+                                        // Deal with any maps (bit fields or enumerations).  A map name that cannot be read is
+                                        // skipped, as TdhEventParser does.
+                                        string mapName;
+                                        if (propertyInfo->MapNameOffset != 0 &&
+                                            TdhEventParser.TryReadUnicodeString(eventInfoBuff, propertyInfo->MapNameOffset, eventInfoLength, out mapName) && mapName != null)
                                         {
-                                            string mapName = new string((char*)(&eventInfoBuff[propertyInfo->MapNameOffset]));
-
                                             if (enumBuffer == null)
                                             {
                                                 enumBuffer = (byte*)System.Runtime.InteropServices.Marshal.AllocHGlobal(buffSize);
@@ -407,14 +417,25 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                                 // TDH sets the size to the bytes it used, so pass enumBuffer's full size each time.
                                                 int enumBufferSize = buffSize;
                                                 var hr = TdhGetEventMapInformation(&eventRecord, mapName, enumInfo, ref enumBufferSize);
-                                                if (hr == 0)
+                                                // TDH sets enumBufferSize to the bytes it filled, which bounds every read below.
+                                                string enumName;
+                                                if (hr == 0 && enumBufferSize <= buffSize && TdhEventParser.ValidateMapInfo(enumInfo, enumBufferSize) &&
+                                                    TdhEventParser.TryReadMapName(enumInfo, enumBuffer, enumBufferSize, out enumName) && enumName != null)
                                                 {
-                                                    // We only support manifest enums for now.  
-                                                    if (enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP ||
-                                                        enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP)
+                                                    // Read every entry name first, so that a map with an unreadable entry is skipped whole.
+                                                    EVENT_MAP_ENTRY* mapEntries = &enumInfo->MapEntryArray;
+                                                    var valueNames = new string[enumInfo->EntryCount];
+                                                    bool entriesRead = true;
+                                                    for (int k = 0; k < enumInfo->EntryCount && entriesRead; k++)
                                                     {
-                                                        string enumName = new string((char*)(&enumBuffer[enumInfo->NameOffset]));
+                                                        entriesRead = TdhEventParser.TryReadUnicodeString(enumBuffer, mapEntries[k].NameOffset, enumBufferSize, out valueNames[k]) && valueNames[k] != null;
+                                                    }
 
+                                                    // We only support manifest enums for now.
+                                                    if (entriesRead &&
+                                                        (enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP ||
+                                                         enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP))
+                                                    {
                                                         // Render map XML using XmlWriter
                                                         var mapSb = new StringBuilder();
                                                         using (var mw = XmlWriter.Create(mapSb, fragmentSettings))
@@ -424,11 +445,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                                                     ? "valueMap" : "bitMap");
                                                             mw.WriteAttributeString("name", enumName);
 
-                                                            EVENT_MAP_ENTRY* mapEntries = &enumInfo->MapEntryArray;
                                                             for (int k = 0; k < enumInfo->EntryCount; k++)
                                                             {
                                                                 int value = mapEntries[k].Value;
-                                                                string valueName = new string((char*)(&enumBuffer[mapEntries[k].NameOffset])).Trim();
+                                                                string valueName = valueNames[k].Trim();
                                                                 string stringId = $"map_{enumName}{valueName}";
 
                                                                 mw.WriteStartElement("map");
@@ -463,13 +483,24 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                         string countAttrib = null;
                                         string lengthAttrib = null;
 
+                                        // The count or length names an earlier property.
                                         if ((propertyInfo->Flags & PROPERTY_FLAGS.ParamCount) != 0)
                                         {
-                                            countAttrib = propertyNames[propertyInfo->CountOrCountIndex];
+                                            countAttrib = propertyInfo->CountOrCountIndex < j ? propertyNames[propertyInfo->CountOrCountIndex] : null;
+                                            if (countAttrib == null)
+                                            {
+                                                templateWritten = false;
+                                                break;
+                                            }
                                         }
                                         else if ((propertyInfo->Flags & PROPERTY_FLAGS.ParamLength) != 0)
                                         {
-                                            lengthAttrib = propertyNames[propertyInfo->LengthOrLengthIndex];
+                                            lengthAttrib = propertyInfo->LengthOrLengthIndex < j ? propertyNames[propertyInfo->LengthOrLengthIndex] : null;
+                                            if (lengthAttrib == null)
+                                            {
+                                                templateWritten = false;
+                                                break;
+                                            }
                                         }
 
                                         // A struct's OutType slot holds NumOfStructMembers, not an output type.
@@ -499,17 +530,20 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     }
                                 }
 
-                                // Template dedup using rendered content
-                                string templateContent = templateSb.ToString();
-                                if (!templateIntern.TryGetValue(templateContent, out templateName))
+                                // Template dedup using rendered content.  A malformed TRACE_EVENT_INFO gets no template.
+                                if (templateWritten)
                                 {
-                                    templateName = eventName + "Args";
-                                    if (eventInfo->EventDescriptor.Version > 0)
+                                    string templateContent = templateSb.ToString();
+                                    if (!templateIntern.TryGetValue(templateContent, out templateName))
                                     {
-                                        templateName += "_V" + eventInfo->EventDescriptor.Version;
-                                    }
+                                        templateName = eventName + "Args";
+                                        if (eventInfo->EventDescriptor.Version > 0)
+                                        {
+                                            templateName += "_V" + eventInfo->EventDescriptor.Version;
+                                        }
 
-                                    templateIntern[templateContent] = templateName;
+                                        templateIntern[templateContent] = templateName;
+                                    }
                                 }
                             }
 
@@ -1072,7 +1106,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             /// <returns></returns>
             public DynamicTraceEventData ParseEventMetaData()
             {
-                if (!ValidateEventInfo())
+                if (!ValidateEventInfo(eventInfo, eventInfoLength))
                 {
                     return null;
                 }
@@ -1384,7 +1418,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Returns null if it does not know how to parse it or if the metadata fails validation.
             internal static unsafe IDictionary<long, string> ParseMap(EVENT_MAP_INFO* enumInfo, byte* enumBuffer, int enumBufferLength)
             {
-                if (enumInfo == null || !ValidateRange(enumBufferLength, 0, EventMapInfoEntryArrayOffset))
+                // The entry array must fit within the buffer before we can index into it below.
+                if (!ValidateMapInfo(enumInfo, enumBufferLength))
                 {
                     return null;
                 }
@@ -1392,13 +1427,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 // We only support manifest enums for now.
                 if (enumInfo->Flag != MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP &&
                     enumInfo->Flag != MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP)
-                {
-                    return null;
-                }
-
-                // The entry array must fit within the buffer before we can index into it below.
-                if (enumInfo->EntryCount < 0 ||
-                    !ValidateRange(enumBufferLength, EventMapInfoEntryArrayOffset, (long)enumInfo->EntryCount * EventMapEntrySize))
                 {
                     return null;
                 }
@@ -1422,6 +1450,15 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 return map;
             }
 
+            // Returns true if the EVENT_MAP_INFO header and its entry array lie within 'enumBufferLength' bytes.
+            internal static unsafe bool ValidateMapInfo(EVENT_MAP_INFO* enumInfo, int enumBufferLength)
+            {
+                return enumInfo != null &&
+                    ValidateRange(enumBufferLength, 0, EventMapInfoEntryArrayOffset) &&
+                    enumInfo->EntryCount >= 0 &&
+                    ValidateRange(enumBufferLength, EventMapInfoEntryArrayOffset, (long)enumInfo->EntryCount * EventMapEntrySize);
+            }
+
             // Reads the map's name (EVENT_MAP_INFO.NameOffset) from 'enumBuffer', bounds-checked against
             // 'enumBufferLength'.  Returns false if the name offset is missing or out of range.
             internal static unsafe bool TryReadMapName(EVENT_MAP_INFO* enumInfo, byte* enumBuffer, int enumBufferLength, out string mapName)
@@ -1436,7 +1473,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Validates the fixed-size TRACE_EVENT_INFO header and that the declared property array fits within
             // the buffer.  This is the minimum required before ParseFields can safely index into the property
             // array; individual string offsets and field ranges are bounds-checked at the point they are read.
-            private bool ValidateEventInfo()
+            internal static bool ValidateEventInfo(TRACE_EVENT_INFO* eventInfo, int eventInfoLength)
             {
                 if (eventInfo == null || !ValidateRange(eventInfoLength, 0, TraceEventInfoPropertyArrayOffset))
                 {
