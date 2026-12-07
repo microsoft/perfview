@@ -375,35 +375,39 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 // in EventPropertyInfoArray, and a member's count or length can name another member.
                                 string[] propertyNames = new string[eventInfo->PropertyCount];
                                 var templateSb = new StringBuilder();
+                                // False if the metadata is malformed, in which case the event gets no template.
+                                bool templateWritten = true;
                                 using (var tw = XmlWriter.Create(templateSb, fragmentSettings))
                                 {
-                                    // Runs of sibling properties still to write, as (next index, end index).  The bottom
-                                    // run is the top-level properties.  A struct property pushes the run of its members,
-                                    // and its <struct> element is closed when that run is used up.
-                                    var runs = new Stack<KeyValuePair<int, int>>();
-                                    runs.Push(new KeyValuePair<int, int>(0, eventInfo->TopLevelPropertyCount));
-                                    int propertiesWritten = 0;
-                                    while (runs.Count > 0)
+                                    // The top-level properties are written in order, and a struct's members right after
+                                    // the struct.  A manifest struct holds only data members, so at most one is open.
+                                    int nextTopLevel = 0;
+                                    int nextMember = 0;
+                                    int memberEnd = 0;
+                                    bool inStruct = false;
+                                    while (true)
                                     {
-                                        var run = runs.Pop();
-                                        if (run.Key >= run.Value)
+                                        int j;
+                                        if (nextMember < memberEnd)
                                         {
-                                            if (runs.Count > 0)
+                                            j = nextMember++;
+                                        }
+                                        else
+                                        {
+                                            if (inStruct)
                                             {
                                                 tw.WriteEndElement(); // struct
+                                                inStruct = false;
                                             }
-                                            continue;
+
+                                            if (nextTopLevel >= eventInfo->TopLevelPropertyCount)
+                                            {
+                                                break;
+                                            }
+
+                                            j = nextTopLevel++;
                                         }
 
-                                        // Each property is written once, so writing more than PropertyCount means the
-                                        // metadata has overlapping struct member ranges.
-                                        if (++propertiesWritten > eventInfo->PropertyCount)
-                                        {
-                                            break;
-                                        }
-
-                                        runs.Push(new KeyValuePair<int, int>(run.Key + 1, run.Value));
-                                        int j = run.Key;
                                         EVENT_PROPERTY_INFO* propertyInfo = &propertyInfos[j];
                                         var propertyName = new string((char*)(&eventInfoBuff[propertyInfo->NameOffset]));
                                         string mapAttrib = null;
@@ -506,28 +510,28 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                                         if (isStruct)
                                         {
+                                            // eventman.xsd allows a struct only data members (at least one), which TDH places
+                                            // after the top-level properties, and a count but no length, so anything else is
+                                            // malformed.
+                                            int memberStart = propertyInfo->StructStartIndex;
+                                            int memberCount = propertyInfo->NumOfStructMembers;
+                                            if (inStruct || lengthAttrib != null || memberStart < eventInfo->TopLevelPropertyCount ||
+                                                memberCount == 0 || memberCount > eventInfo->PropertyCount - memberStart)
+                                            {
+                                                templateWritten = false;
+                                                break;
+                                            }
+
                                             tw.WriteStartElement("struct");
                                             tw.WriteAttributeString("name", propertyName);
                                             if (countAttrib != null)
                                             {
                                                 tw.WriteAttributeString("count", countAttrib);
                                             }
-                                            if (lengthAttrib != null)
-                                            {
-                                                tw.WriteAttributeString("length", lengthAttrib);
-                                            }
 
-                                            // TDH places a struct's members after the struct itself.
-                                            int memberStart = propertyInfo->StructStartIndex;
-                                            int memberCount = propertyInfo->NumOfStructMembers;
-                                            if (j < memberStart && memberCount <= eventInfo->PropertyCount - memberStart)
-                                            {
-                                                runs.Push(new KeyValuePair<int, int>(memberStart, memberStart + memberCount));
-                                            }
-                                            else
-                                            {
-                                                tw.WriteEndElement(); // struct
-                                            }
+                                            nextMember = memberStart;
+                                            memberEnd = memberStart + memberCount;
+                                            inStruct = true;
                                             continue;
                                         }
 
@@ -565,16 +569,19 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 }
 
                                 // Template dedup using rendered content
-                                string templateContent = templateSb.ToString();
-                                if (!templateIntern.TryGetValue(templateContent, out templateName))
+                                if (templateWritten)
                                 {
-                                    templateName = eventName + "Args";
-                                    if (eventInfo->EventDescriptor.Version > 0)
+                                    string templateContent = templateSb.ToString();
+                                    if (!templateIntern.TryGetValue(templateContent, out templateName))
                                     {
-                                        templateName += "_V" + eventInfo->EventDescriptor.Version;
-                                    }
+                                        templateName = eventName + "Args";
+                                        if (eventInfo->EventDescriptor.Version > 0)
+                                        {
+                                            templateName += "_V" + eventInfo->EventDescriptor.Version;
+                                        }
 
-                                    templateIntern[templateContent] = templateName;
+                                        templateIntern[templateContent] = templateName;
+                                    }
                                 }
                             }
 
