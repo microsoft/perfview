@@ -230,6 +230,14 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         fixed (byte* manifestEventInfoBuff = buffer)
                         {
                             byte* eventInfoBuff = versionEventInfo != IntPtr.Zero ? (byte*)versionEventInfo : manifestEventInfoBuff;
+                            // The bytes from eventInfoBuff to the end of the buffer holding it.  TdhGetAllEventsInformation's
+                            // pointers are read from the buffer itself, so one outside versionBuffer gets 0.
+                            int eventInfoLength = buffer.Length;
+                            if (versionEventInfo != IntPtr.Zero)
+                            {
+                                long versionOffset = eventInfoBuff - versionBuffer;
+                                eventInfoLength = 0 <= versionOffset && versionOffset <= versionBufferSize ? versionBufferSize - (int)versionOffset : 0;
+                            }
                             var eventInfo = (TRACE_EVENT_INFO*)eventInfoBuff;
                             EVENT_PROPERTY_INFO* propertyInfos = &eventInfo->EventPropertyInfoArray;
 
@@ -515,14 +523,17 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                                 // The manifest's own event name and attributes.  The name need not be a valid or
                                 // unique symbol, so the symbol above is still built from the task and opcode.
-                                if (eventInfo->EventNameOffset != 0)
+                                // Either is omitted if absent, out of range or unterminated.
+                                TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->EventNameOffset, eventInfoLength, out string manifestEventName);
+                                if (manifestEventName != null)
                                 {
-                                    ew.WriteAttributeString("name", new string((char*)(&eventInfoBuff[eventInfo->EventNameOffset])));
+                                    ew.WriteAttributeString("name", manifestEventName);
                                 }
 
-                                if (eventInfo->EventAttributesOffset != 0)
+                                TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->EventAttributesOffset, eventInfoLength, out string manifestEventAttributes);
+                                if (manifestEventAttributes != null)
                                 {
-                                    ew.WriteAttributeString("attributes", new string((char*)(&eventInfoBuff[eventInfo->EventAttributesOffset])));
+                                    ew.WriteAttributeString("attributes", manifestEventAttributes);
                                 }
 
                                 ew.WriteAttributeString("version", eventInfo->EventDescriptor.Version.ToString());
@@ -1469,7 +1480,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Reads a null-terminated Unicode string starting at 'offset' in 'buffer', refusing to read past
             // 'bufferLength'.  An offset of 0 means the string is absent (returns true with a null value); any
             // other offset that is out of range or lacks a terminator within the buffer returns false.
-            private static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
+            internal static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
             {
                 value = null;
                 if (offset == 0)
