@@ -156,8 +156,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             string providerName = null;
             SortedDictionary<int, List<string>> events = new SortedDictionary<int, List<string>>();
             // Versions that IncludeNonContiguousVersions looked for but could not read: KEY is the version, VALUE is the
-            // TdhGetAllEventsInformation status
-            List<KeyValuePair<int, int>> unreadVersions = new List<KeyValuePair<int, int>>();
+            // TdhGetAllEventsInformation status. Null until one is found.
+            List<KeyValuePair<int, int>> unreadVersions = null;
             // We keep tasks separated by task ID
             SortedDictionary<int, TaskInfo> tasks = new SortedDictionary<int, TaskInfo>();
             // Templates: KEY is the rendered XML content of the template fields, VALUE is the template name
@@ -286,6 +286,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             {
                                 // The version may have events, and they are not enumerated, so they cannot be read one by
                                 // one either. Say so in the manifest rather than silently leave them out.
+                                if (unreadVersions == null)
+                                {
+                                    unreadVersions = new List<KeyValuePair<int, int>>();
+                                }
                                 unreadVersions.Add(new KeyValuePair<int, int>(version, versionStatus));
                             }
                             foreach (var reportedDescriptor in reportedDescriptors)
@@ -299,7 +303,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             }
                         }
                         descriptors = allDescriptors.ToArray();
-                        versionEventInfos.Clear();
                     }
 
                     foreach (var descriptor in descriptors)
@@ -785,7 +788,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         writer.WriteRaw(eventXml);
                     }
                 }
-                if (unreadVersions.Count > 0)
+                if (unreadVersions != null)
                 {
                     var unread = new StringBuilder(" The events of these versions could not be read (TdhGetAllEventsInformation status):");
                     foreach (var unreadVersion in unreadVersions)
@@ -906,12 +909,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
         /// <summary>
         /// Reads every event of 'version' with TdhGetAllEventsInformation into 'buffer', which the caller owns and
-        /// frees, allocating or growing it as needed. 'eventInfos' is refilled with each event's TRACE_EVENT_INFO,
-        /// keyed by descriptor; the infos point into 'buffer' and are valid until the next call. If 'reported' is given,
-        /// the descriptors are also appended to it in the order TDH returned them. Returns TdhGetAllEventsInformation's
-        /// status: ERROR_NOT_FOUND if the version has no events, or ERROR_PROC_NOT_FOUND if tdh.dll on this OS does not
-        /// export it. If the call fails, 'eventInfos' is left empty and the caller falls back to
-        /// TdhGetManifestEventInformation.
+        /// frees, allocating or growing it as needed. 'eventInfos' is cleared, then, unless 'reported' is given, refilled
+        /// with each event's TRACE_EVENT_INFO, keyed by descriptor; the infos point into 'buffer' and are valid until the
+        /// next call. If 'reported' is given, the descriptors are appended to it instead, in the order TDH returned
+        /// them. Returns TdhGetAllEventsInformation's status: ERROR_NOT_FOUND if the version has no events, or
+        /// ERROR_PROC_NOT_FOUND if tdh.dll on this OS does not export it. If the call fails, 'eventInfos' is left empty
+        /// and the caller falls back to TdhGetManifestEventInformation.
         /// </summary>
         private static int GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos, List<EVENT_DESCRIPTOR> reported = null)
         {
@@ -960,10 +963,16 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             var versionEventInfos = (TRACE_EVENT_INFO**)buffer;
             for (int i = 0; i < count; i++)
             {
-                eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
-                reported?.Add(versionEventInfos[i]->EventDescriptor);
+                if (reported != null)
+                {
+                    reported.Add(versionEventInfos[i]->EventDescriptor);
+                }
+                else
+                {
+                    eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
+                }
             }
-            return status;
+            return 0;
         }
 
         /// <summary>
@@ -1038,10 +1047,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 {
                     EvtClose(eventMetadataEnum);
                 }
-                if (publisherMetadata != IntPtr.Zero)
-                {
-                    EvtClose(publisherMetadata);
-                }
+                EvtClose(publisherMetadata);
             }
         }
 
