@@ -272,6 +272,38 @@ namespace TraceEventTests
         }
 
         /// <summary>
+        /// Test that sibling structs each hold only their own members, and that the field after them stays at template
+        /// level. Kernel-Processor-Power's BiosPStatesRundown (event 43) has the structs PctControl and PctStatus followed
+        /// by StateCount.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_SiblingStructsKeepTheirOwnMembers()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-Kernel-Processor-Power");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var eventNode = (XmlElement)xmlDoc.SelectSingleNode("//e:event[@value='43'][@version='0']", nsmgr);
+            Assert.NotNull(eventNode);
+            var template = xmlDoc.SelectSingleNode($"//e:template[@tid='{eventNode.GetAttribute("template")}']", nsmgr);
+            Assert.NotNull(template);
+
+            // Each top-level element as data:Name or struct:Name{members}.
+            List<string> fields = template.ChildNodes.OfType<XmlElement>().Select(e => e.LocalName == "struct"
+                ? "struct:" + e.GetAttribute("name") + "{" + string.Join(",", e.ChildNodes.OfType<XmlElement>().Select(m => m.GetAttribute("name"))) + "}"
+                : "data:" + e.GetAttribute("name")).ToList();
+            _output.WriteLine(string.Join(" ", fields));
+
+            int pctControl = fields.IndexOf("struct:PctControl{AddressSpaceId,BitWidth,BitOffset,AccessSize,Address}");
+            Assert.True(pctControl >= 0 && pctControl + 2 < fields.Count, string.Join(" ", fields));
+            Assert.Equal("struct:PctStatus{AddressSpaceId,BitWidth,BitOffset,AccessSize,Address}", fields[pctControl + 1]);
+            Assert.Equal("data:StateCount", fields[pctControl + 2]);
+        }
+
+        /// <summary>
         /// Test that events sharing an Id and Version keep their own fields. Kerberos event 13 is two Event Log
         /// message ids, 0x0000000D and 0x8000000D, that differ only in the severity bits.
         /// </summary>

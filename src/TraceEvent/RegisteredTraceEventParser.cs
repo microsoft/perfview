@@ -385,6 +385,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     int nextMember = 0;
                                     int memberEnd = 0;
                                     bool inStruct = false;
+                                    // Struct members follow the top-level properties, each struct's after the previous one's,
+                                    // so a struct whose members start before this overlaps another struct or the top level.
+                                    int firstFreeMember = eventInfo->TopLevelPropertyCount;
                                     while (true)
                                     {
                                         int j;
@@ -499,11 +502,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                             countAttrib = propertyInfo->CountOrCountIndex.ToString();
                                         }
 
-                                        if ((propertyInfo->Flags & PROPERTY_FLAGS.ParamLength) != 0)
+                                        // A struct has no length; one with a length flag is rejected below, before any lookup.
+                                        if (!isStruct && (propertyInfo->Flags & PROPERTY_FLAGS.ParamLength) != 0)
                                         {
                                             lengthAttrib = propertyNames[propertyInfo->LengthOrLengthIndex];
                                         }
-                                        else if ((propertyInfo->Flags & PROPERTY_FLAGS.ParamFixedLength) != 0)
+                                        else if (!isStruct && (propertyInfo->Flags & PROPERTY_FLAGS.ParamFixedLength) != 0)
                                         {
                                             lengthAttrib = propertyInfo->LengthOrLengthIndex.ToString();
                                         }
@@ -515,8 +519,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                             // malformed.
                                             int memberStart = propertyInfo->StructStartIndex;
                                             int memberCount = propertyInfo->NumOfStructMembers;
-                                            if (inStruct || lengthAttrib != null || memberStart < eventInfo->TopLevelPropertyCount ||
-                                                memberCount == 0 || memberCount > eventInfo->PropertyCount - memberStart)
+                                            if (inStruct || (propertyInfo->Flags & (PROPERTY_FLAGS.ParamLength | PROPERTY_FLAGS.ParamFixedLength)) != 0 ||
+                                                memberStart < firstFreeMember || memberCount == 0 || memberCount > eventInfo->PropertyCount - memberStart)
                                             {
                                                 templateWritten = false;
                                                 break;
@@ -531,6 +535,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                                             nextMember = memberStart;
                                             memberEnd = memberStart + memberCount;
+                                            firstFreeMember = memberEnd;
                                             inStruct = true;
                                             continue;
                                         }
