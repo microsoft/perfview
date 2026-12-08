@@ -203,17 +203,19 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             };
 
             int status;
+            // The bytes TdhEnumerateManifestProviderEvents wrote, which bound the descriptors read below.
+            int enumeratedSize;
 
             for (; ; )
             {
-                int size = buffer.Length;
-                status = TdhEnumerateManifestProviderEvents(eventRecord.EventHeader.ProviderId, buffer, ref size);
-                if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
+                enumeratedSize = buffer.Length;
+                status = TdhEnumerateManifestProviderEvents(eventRecord.EventHeader.ProviderId, buffer, ref enumeratedSize);
+                if (status != 122 || 2_000_000 < enumeratedSize) // 122 == Insufficient buffer keep it under 2Meg
                 {
                     break;
                 }
 
-                buffer = new byte[size];
+                buffer = new byte[enumeratedSize];
             }
 
             bool includeNonContiguousVersions = (options & ManifestGenerationOptions.IncludeNonContiguousVersions) != 0;
@@ -227,7 +229,18 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 {
                     const int NumberOfEventsOffset = 0;
                     const int FirstDescriptorOffset = 8;
-                    int eventCount = status == 0 ? BitConverter.ToInt32(buffer, NumberOfEventsOffset) : 0;
+                    int eventCount = 0;
+                    if (status == 0)
+                    {
+                        // PROVIDER_EVENT_INFO: the event count, padding, then the descriptors. Read only what TDH wrote.
+                        int enumeratedLength = Math.Min(enumeratedSize, buffer.Length);
+                        if (!TdhEventParser.ValidateRange(enumeratedLength, 0, FirstDescriptorOffset) ||
+                            (eventCount = BitConverter.ToInt32(buffer, NumberOfEventsOffset)) < 0 ||
+                            !TdhEventParser.ValidateRange(enumeratedLength, FirstDescriptorOffset, (long)eventCount * sizeof(EVENT_DESCRIPTOR)))
+                        {
+                            throw new ApplicationException("Could not read the events of provider " + providerGuid.ToString());
+                        }
+                    }
                     var descriptors = new EVENT_DESCRIPTOR[eventCount];
                     if (eventCount != 0)
                     {
@@ -912,9 +925,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// frees, allocating or growing it as needed. 'eventInfos' is cleared, then, unless 'reported' is given, refilled
         /// with each event's TRACE_EVENT_INFO, keyed by descriptor; the infos point into 'buffer' and are valid until the
         /// next call. If 'reported' is given, the descriptors are appended to it instead, in the order TDH returned
-        /// them. Returns TdhGetAllEventsInformation's status: ERROR_NOT_FOUND if the version has no events, or
-        /// ERROR_PROC_NOT_FOUND if tdh.dll on this OS does not export it. If the call fails, 'eventInfos' is left empty
-        /// and the caller falls back to TdhGetManifestEventInformation.
+        /// them. Returns TdhGetAllEventsInformation's status: ERROR_NOT_FOUND if the version has no events,
+        /// ERROR_PROC_NOT_FOUND if tdh.dll on this OS does not export it, or ERROR_INVALID_DATA if what it wrote does not
+        /// fit in the bytes it reported. If the call fails, 'eventInfos' is left empty and the caller falls back to
+        /// TdhGetManifestEventInformation.
         /// </summary>
         private static int GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos, List<EVENT_DESCRIPTOR> reported = null)
         {
@@ -925,7 +939,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             eventRecord.EventHeader.ProviderId = providerGuid;
             eventRecord.EventHeader.Version = version;
 
-            int count, status;
+            int count, status, size;
             try
             {
                 for (; ; )
@@ -935,7 +949,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         buffer = (byte*)Marshal.AllocHGlobal(bufferSize);
                     }
 
-                    int size = bufferSize;
+                    size = bufferSize;
                     // pIndex is the position of the event whose Id matches the record's, not an offset to the first.
                     status = TdhGetAllEventsInformation(&eventRecord, IntPtr.Zero, out _, out count, buffer, ref size);
                     if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
@@ -959,8 +973,23 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 return status;
             }
 
-            // The buffer starts with 'count' TRACE_EVENT_INFO pointers into itself.
+            // The buffer starts with 'count' TRACE_EVENT_INFO pointers into itself. Check that the pointers, and the
+            // fixed part of each TRACE_EVENT_INFO they point to, lie within the bytes TDH wrote before using any of them.
+            int written = Math.Min(size, bufferSize);
+            if (count < 0 || !TdhEventParser.ValidateRange(written, 0, (long)count * sizeof(TRACE_EVENT_INFO*)))
+            {
+                return ERROR_INVALID_DATA;
+            }
             var versionEventInfos = (TRACE_EVENT_INFO**)buffer;
+            for (int i = 0; i < count; i++)
+            {
+                long offset = (byte*)versionEventInfos[i] - buffer;
+                if (offset < 0 || offset > written ||
+                    !TdhEventParser.ValidateRange(written, (int)offset, TdhEventParser.TraceEventInfoPropertyArrayOffset))
+                {
+                    return ERROR_INVALID_DATA;
+                }
+            }
             for (int i = 0; i < count; i++)
             {
                 if (reported != null)
@@ -1061,7 +1090,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             int used;
             value = 0;
             if (!EvtGetEventMetadataProperty(eventMetadata, propertyId, 0, EvtVariantSize, variant, out used) ||
-                *(int*)(variant + 12) != EvtVarTypeUInt32)
+                used < EvtVariantSize || *(int*)(variant + 12) != EvtVarTypeUInt32)
             {
                 return false;
             }
@@ -1080,12 +1109,18 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             byte* buffer = stackalloc byte[BufferSize];
             int used;
             if (!EvtGetPublisherMetadataProperty(publisherMetadata, PublisherMetadataPublisherGuid, 0, BufferSize, buffer, out used) ||
-                *(int*)(buffer + 12) != EvtVarTypeGuid)
+                used < EvtVariantSize || used > BufferSize || *(int*)(buffer + 12) != EvtVarTypeGuid)
             {
                 return Guid.Empty;
             }
 
-            return **(Guid**)buffer;
+            // Read the GUID only if it lies within the bytes wevtapi wrote.
+            long guidOffset = *(byte**)buffer - buffer;
+            if (guidOffset < EvtVariantSize || guidOffset > used - sizeof(Guid))
+            {
+                return Guid.Empty;
+            }
+            return *(Guid*)(buffer + guidOffset);
         }
 
         private static string MakeLegalIdentifier(string name)
@@ -1733,7 +1768,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
 
             // Returns true if [offset, offset + size) lies entirely within a buffer of 'bufferLength' bytes.
-            private static bool ValidateRange(int bufferLength, int offset, long size)
+            internal static bool ValidateRange(int bufferLength, int offset, long size)
             {
                 return bufferLength >= 0 &&
                     offset >= 0 &&
@@ -1773,7 +1808,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             #region private
             private const int MaxParseFieldRecursionDepth = 32;
             private int _totalFieldsParsed;          // cumulative fields parsed across all ParseFields frames; bounds total work
-            private static readonly int TraceEventInfoPropertyArrayOffset = (int)Marshal.OffsetOf(typeof(TRACE_EVENT_INFO), "EventPropertyInfoArray");
+            internal static readonly int TraceEventInfoPropertyArrayOffset = (int)Marshal.OffsetOf(typeof(TRACE_EVENT_INFO), "EventPropertyInfoArray");
             private static readonly int EventPropertyInfoSize = Marshal.SizeOf(typeof(EVENT_PROPERTY_INFO));
             private static readonly int EventMapInfoEntryArrayOffset = (int)Marshal.OffsetOf(typeof(EVENT_MAP_INFO), "MapEntryArray");
             private static readonly int EventMapEntrySize = Marshal.SizeOf(typeof(EVENT_MAP_ENTRY));
@@ -2040,6 +2075,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
         // GetAllEventsInformation: tdh.dll does not export TdhGetAllEventsInformation (winerror.h).
         private const int ERROR_PROC_NOT_FOUND = 127;
+
+        // GetAllEventsInformation: TdhGetAllEventsInformation's output does not fit in the bytes it reported (winerror.h).
+        private const int ERROR_INVALID_DATA = 13;
 
         // EVT_EVENT_METADATA_PROPERTY_ID (winevt.h)
         private const int EventMetadataEventID = 0;
