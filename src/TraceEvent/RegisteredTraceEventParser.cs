@@ -378,9 +378,21 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                             // Ensure task name is unique.  
                             int taskNumForName;
-                            if (taskNames.TryGetValue(taskName, out taskNumForName) && taskNumForName != eventInfo->EventDescriptor.Task)
+                            TaskInfo declaredTask;
+                            if (validManifest && tasks.TryGetValue(eventInfo->EventDescriptor.Task, out declaredTask))
+                            {
+                                // A task is declared once, so every event in it refers to it by that declaration's name.
+                                taskName = declaredTask.Name;
+                            }
+                            else if (taskNames.TryGetValue(taskName, out taskNumForName) && taskNumForName != eventInfo->EventDescriptor.Task)
                             {
                                 taskName = taskName + "_" + eventInfo->EventDescriptor.Task.ToString();
+
+                                // In a valid manifest, that name too must be one no other task has.
+                                while (validManifest && taskNames.TryGetValue(taskName, out taskNumForName) && taskNumForName != eventInfo->EventDescriptor.Task)
+                                {
+                                    taskName = taskName + "_" + eventInfo->EventDescriptor.Task.ToString();
+                                }
                             }
 
                             taskNames[taskName] = eventInfo->EventDescriptor.Task;
@@ -456,6 +468,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 // A provider-level opcode is declared once for all tasks, so its name is made with task 0.
                                 int taskForName = providerLevelOpcode ? 0 : eventInfo->EventDescriptor.Task;
                                 opcodeName = opcodeName + "_" + taskForName.ToString() + "_" + eventInfo->EventDescriptor.Opcode.ToString();
+
+                                // In a valid manifest, that name too must be one no other opcode has.
+                                while (validManifest && opcodeNames.TryGetValue(opcodeName, out opcodeNumForName) && opcodeNumForName != eventInfo->EventDescriptor.Opcode)
+                                {
+                                    opcodeName = opcodeName + "_" + eventInfo->EventDescriptor.Opcode.ToString();
+                                }
                             }
                             opcodeNames[opcodeName] = eventInfo->EventDescriptor.Opcode;
 
