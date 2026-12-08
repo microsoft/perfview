@@ -230,76 +230,141 @@ namespace TraceEventTests
         }
 
         /// <summary>
-        /// Test that GenerateValidManifest gives events without a task (task 0) no task and names them by event or message
-        /// id, and that without it they keep the task_0 names.  Microsoft-Windows-Security-Kerberos's events all have task 0.
+        /// Test that without GenerateValidManifest, events without a task keep task 0.  Microsoft-Windows-Security-Kerberos's
+        /// events all have task 0.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_DeclaresTask0WithoutGenerateValidManifest()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Security-Kerberos", ManifestGenerationOptions.None, out nsmgr);
+
+            Assert.NotNull(manifest.SelectSingleNode("//e:tasks/e:task[@value='0']", nsmgr));
+        }
+
+        /// <summary>
+        /// Test that GenerateValidManifest neither declares task 0 nor gives it to events without a task.
+        /// Microsoft-Windows-Security-Kerberos's events all have task 0.
         /// </summary>
         [WindowsFact]
         public void GetManifestForRegisteredProvider_GenerateValidManifestDeclaresNoTask0()
         {
-            const string providerName = "Microsoft-Windows-Security-Kerberos";
-            var nsmgr = new XmlNamespaceManager(new NameTable());
-            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Security-Kerberos", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
 
-            var legacy = new XmlDocument();
-            legacy.LoadXml(RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerName));
-            Assert.NotNull(legacy.SelectSingleNode("//e:tasks/e:task[@value='0']", nsmgr));
-
-            var valid = new XmlDocument();
-            valid.LoadXml(RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerName, ManifestGenerationOptions.GenerateValidManifest));
-            Assert.Null(valid.SelectSingleNode("//e:tasks/e:task[@value='0']", nsmgr));
-
-            XmlNodeList events = valid.SelectNodes("//e:events/e:event", nsmgr);
+            Assert.Null(manifest.SelectSingleNode("//e:tasks/e:task[@value='0']", nsmgr));
+            XmlNodeList events = manifest.SelectNodes("//e:events/e:event", nsmgr);
             Assert.True(events.Count > 0);
-            var identities = new HashSet<string>();
             foreach (XmlElement eventNode in events)
             {
-                string symbol = eventNode.GetAttribute("symbol");
-                string value = eventNode.GetAttribute("value");
-                Assert.False(eventNode.HasAttribute("task"), $"Event {value} has task '{eventNode.GetAttribute("task")}'");
-                Assert.True(symbol.StartsWith("Event_") || symbol.StartsWith("Message_0x"), $"Event {value} is named '{symbol}'");
-
-                // Event Log-era events are written with their message ids, which keeps apart Kerberos's 0x0000000D and
-                // 0x8000000D (both Id 13, Version 0).
-                if (symbol.StartsWith("Message_0x"))
-                {
-                    Assert.Equal("0x" + symbol.Substring("Message_0x".Length), value);
-                    Assert.Contains("win:EventlogClassic", eventNode.GetAttribute("keywords").Split(' '));
-                }
-                Assert.True(identities.Add(value + "/" + eventNode.GetAttribute("version")), $"Events share value {value} and version {eventNode.GetAttribute("version")}");
+                Assert.False(eventNode.HasAttribute("task"), $"Event {eventNode.GetAttribute("value")} has task '{eventNode.GetAttribute("task")}'");
             }
         }
 
         /// <summary>
-        /// Test that with GenerateValidManifest, tasks use the manifest's names, keep their messages as display text, and
-        /// that event symbols and template ids are C identifiers.  Microsoft-Windows-DotNETRuntime's task 1 is named
-        /// GarbageCollection; its message is GC.
+        /// Test that GenerateValidManifest names events without a task by their event id (Event_&lt;id&gt;) or Event Log
+        /// message id (Message_0x&lt;id&gt;).  Microsoft-Windows-Security-Kerberos's events all have task 0.
         /// </summary>
         [WindowsFact]
-        public void GetManifestForRegisteredProvider_UsesTaskNamesAndLegalSymbols()
+        public void GetManifestForRegisteredProvider_NamesTasklessEventsById()
         {
-            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-DotNETRuntime", ManifestGenerationOptions.GenerateValidManifest);
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Security-Kerberos", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
 
-            var xmlDoc = new XmlDocument();
-            xmlDoc.LoadXml(manifest);
-            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
-            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+            XmlNodeList events = manifest.SelectNodes("//e:events/e:event", nsmgr);
+            Assert.True(events.Count > 0);
+            foreach (XmlElement eventNode in events)
+            {
+                string symbol = eventNode.GetAttribute("symbol");
+                Assert.True(symbol.StartsWith("Event_") || symbol.StartsWith("Message_0x"), $"Event {eventNode.GetAttribute("value")} is named '{symbol}'");
+            }
+        }
 
-            var task = (XmlElement)xmlDoc.SelectSingleNode("//e:tasks/e:task[@value='1']", nsmgr);
+        /// <summary>
+        /// Test that GenerateValidManifest writes an Event Log event's message id as its value, with the
+        /// win:EventlogClassic keyword that mc.exe needs to accept it.  Microsoft-Windows-Security-Kerberos has Event Log
+        /// events, such as 0x0000000D and 0x8000000D (both Id 13, Version 0).
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_WritesEventLogMessageIds()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Security-Kerberos", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+
+            XmlNodeList events = manifest.SelectNodes("//e:events/e:event[starts-with(@symbol, 'Message_0x')]", nsmgr);
+            Assert.True(events.Count > 0);
+            foreach (XmlElement eventNode in events)
+            {
+                string symbol = eventNode.GetAttribute("symbol");
+                Assert.Equal("0x" + symbol.Substring("Message_0x".Length), eventNode.GetAttribute("value"));
+                Assert.Contains("win:EventlogClassic", eventNode.GetAttribute("keywords").Split(' '));
+            }
+        }
+
+        /// <summary>
+        /// Test that with GenerateValidManifest, no two events share a value and version, which mc.exe rejects.
+        /// Microsoft-Windows-Security-Kerberos's Event Log events 0x0000000D and 0x8000000D are both Id 13, Version 0.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_GivesEventsUniqueValuesAndVersions()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Security-Kerberos", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+
+            var identities = new HashSet<string>();
+            foreach (XmlElement eventNode in manifest.SelectNodes("//e:events/e:event", nsmgr))
+            {
+                string identity = eventNode.GetAttribute("value") + "/" + eventNode.GetAttribute("version");
+                Assert.True(identities.Add(identity), $"Events share value and version {identity}");
+            }
+        }
+
+        /// <summary>
+        /// Test that with GenerateValidManifest, tasks use the manifest's names rather than their display text.
+        /// Microsoft-Windows-DotNETRuntime's task 1 is named GarbageCollection; its display text is GC.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_UsesTaskNames()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-DotNETRuntime", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+
+            var task = (XmlElement)manifest.SelectSingleNode("//e:tasks/e:task[@value='1']", nsmgr);
             Assert.NotNull(task);
             Assert.Equal("GarbageCollection", task.GetAttribute("name"));
+        }
 
-            // The message keeps the task's display text.
-            string messageId = task.GetAttribute("message").Substring("$(string.".Length).TrimEnd(')');
-            var message = (XmlElement)xmlDoc.SelectSingleNode($"//e:stringTable/e:string[@id='{messageId}']", nsmgr);
-            Assert.NotNull(message);
-            Assert.Equal("GC", message.GetAttribute("value"));
+        /// <summary>
+        /// Test that with GenerateValidManifest, a task's message is its display text.  Microsoft-Windows-DotNETRuntime's
+        /// task 1 (GarbageCollection) has the display text GC.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_KeepsTaskMessages()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-DotNETRuntime", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+
+            var task = (XmlElement)manifest.SelectSingleNode("//e:tasks/e:task[@value='1']", nsmgr);
+            Assert.NotNull(task);
+            Assert.Equal("GC", GetMessageText(manifest, nsmgr, task));
+        }
+
+        /// <summary>
+        /// Test that with GenerateValidManifest, event symbols and template ids are C identifiers.
+        /// Microsoft-Windows-DotNETRuntime has many events and templates.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_WritesLegalSymbols()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-DotNETRuntime", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
 
             var symbol = new Regex("^[_a-zA-Z][_0-9a-zA-Z]*$");
-            foreach (XmlElement eventNode in xmlDoc.SelectNodes("//e:events/e:event", nsmgr))
+            foreach (XmlElement eventNode in manifest.SelectNodes("//e:events/e:event", nsmgr))
             {
                 Assert.Matches(symbol, eventNode.GetAttribute("symbol"));
             }
-            foreach (XmlElement template in xmlDoc.SelectNodes("//e:templates/e:template", nsmgr))
+            foreach (XmlElement template in manifest.SelectNodes("//e:templates/e:template", nsmgr))
             {
                 Assert.Matches(symbol, template.GetAttribute("tid"));
             }
@@ -313,44 +378,78 @@ namespace TraceEventTests
         [WindowsFact]
         public void GetManifestForRegisteredProvider_DeclaresTaskNamePrefixes()
         {
-            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-TaskScheduler", ManifestGenerationOptions.GenerateValidManifest);
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-TaskScheduler", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
 
-            var xmlDoc = new XmlDocument();
-            xmlDoc.LoadXml(manifest);
-            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
-            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
-
-            var task = (XmlElement)xmlDoc.SelectSingleNode("//e:tasks/e:task[@value='100']", nsmgr);
+            var task = (XmlElement)manifest.SelectSingleNode("//e:tasks/e:task[@value='100']", nsmgr);
             Assert.NotNull(task);
             Assert.Equal("task:JobExecute", task.GetAttribute("name"));
             Assert.False(string.IsNullOrEmpty(task.GetNamespaceOfPrefix("task")), "Prefix 'task' is not declared");
         }
 
         /// <summary>
-        /// Test that with GenerateValidManifest, keywords keep their messages as display text and their namespace prefixes
-        /// are declared.  Microsoft-Windows-DotNETRuntime's GCKeyword has the message GC, and Microsoft-Windows-TCPIP's
-        /// keywords use the ut prefix (e.g. ut:TcpipEndpoint).
+        /// Test that with GenerateValidManifest, a keyword's message is its display text.  Microsoft-Windows-DotNETRuntime's
+        /// GCKeyword has the display text GC.
         /// </summary>
         [WindowsFact]
-        public void GetManifestForRegisteredProvider_UsesKeywordMessagesAndPrefixes()
+        public void GetManifestForRegisteredProvider_KeepsKeywordMessages()
         {
-            var nsmgr = new XmlNamespaceManager(new NameTable());
-            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-DotNETRuntime", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
 
-            var clr = new XmlDocument();
-            clr.LoadXml(RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-DotNETRuntime", ManifestGenerationOptions.GenerateValidManifest));
-            var keyword = (XmlElement)clr.SelectSingleNode("//e:keywords/e:keyword[@name='GCKeyword']", nsmgr);
+            var keyword = (XmlElement)manifest.SelectSingleNode("//e:keywords/e:keyword[@name='GCKeyword']", nsmgr);
             Assert.NotNull(keyword);
-            string messageId = keyword.GetAttribute("message").Substring("$(string.".Length).TrimEnd(')');
-            var message = (XmlElement)clr.SelectSingleNode($"//e:stringTable/e:string[@id='{messageId}']", nsmgr);
-            Assert.NotNull(message);
-            Assert.Equal("GC", message.GetAttribute("value"));
+            Assert.Equal("GC", GetMessageText(manifest, nsmgr, keyword));
+        }
 
-            var tcpip = new XmlDocument();
-            tcpip.LoadXml(RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-TCPIP", ManifestGenerationOptions.GenerateValidManifest));
-            var prefixed = (XmlElement)tcpip.SelectSingleNode("//e:keywords/e:keyword[starts-with(@name, 'ut:')]", nsmgr);
-            Assert.NotNull(prefixed);
-            Assert.False(string.IsNullOrEmpty(prefixed.GetNamespaceOfPrefix("ut")), "Prefix 'ut' is not declared");
+        /// <summary>
+        /// Test that with GenerateValidManifest, a namespace prefix in a keyword name is declared.
+        /// Microsoft-Windows-TCPIP's keywords use the ut prefix (e.g. ut:TcpipEndpoint).
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_DeclaresKeywordNamePrefixes()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-TCPIP", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+
+            var keyword = (XmlElement)manifest.SelectSingleNode("//e:keywords/e:keyword[starts-with(@name, 'ut:')]", nsmgr);
+            Assert.NotNull(keyword);
+            Assert.False(string.IsNullOrEmpty(keyword.GetNamespaceOfPrefix("ut")), "Prefix 'ut' is not declared");
+        }
+
+        /// <summary>
+        /// Test that with GenerateValidManifest, an opcode the provider declares for all tasks is declared once, for the
+        /// provider, and not inside the task of an event that uses it.  Microsoft-Windows-Services event 105 is in task
+        /// ServiceStatusChange and uses the provider's StatusChange opcode.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_DeclaresProviderLevelOpcodesOnce()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Services", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+
+            var eventNode = (XmlElement)manifest.SelectSingleNode("//e:events/e:event[@value='105']", nsmgr);
+            Assert.NotNull(eventNode);
+            string opcode = eventNode.GetAttribute("opcode");
+            Assert.Equal("StatusChange", opcode);
+            Assert.Equal(1, manifest.SelectNodes($"//e:provider/e:opcodes/e:opcode[@name='{opcode}']", nsmgr).Count);
+            Assert.Equal(0, manifest.SelectNodes($"//e:tasks/e:task/e:opcodes/e:opcode[@name='{opcode}']", nsmgr).Count);
+        }
+
+        /// <summary>
+        /// Test that with GenerateValidManifest, an event whose name another event has gets its event id, after an
+        /// underscore when the name ends in a digit.  Microsoft-Windows-Kernel-Processor-Power's events 55 and 56 are both
+        /// in task Summary2, so event 56 is Summary2_56.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_GivesClashingNamesTheEventId()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Kernel-Processor-Power", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+
+            var eventNode = (XmlElement)manifest.SelectSingleNode("//e:events/e:event[@value='56']", nsmgr);
+            Assert.NotNull(eventNode);
+            Assert.Equal("Summary2_56", eventNode.GetAttribute("symbol"));
         }
 
         /// <summary>
@@ -749,6 +848,28 @@ namespace TraceEventTests
 
                 Assert.Null(template);
             }
+        }
+
+        /// <summary>
+        /// Returns the provider's manifest, with 'nsmgr' mapping the prefix e to the manifest namespace.
+        /// </summary>
+        private static XmlDocument LoadManifest(string providerName, ManifestGenerationOptions options, out XmlNamespaceManager nsmgr)
+        {
+            var manifest = new XmlDocument();
+            manifest.LoadXml(RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerName, options));
+            nsmgr = new XmlNamespaceManager(manifest.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+            return manifest;
+        }
+
+        /// <summary>
+        /// Returns the string-table text that 'element''s message attribute refers to, or null if there is none.
+        /// </summary>
+        private static string GetMessageText(XmlDocument manifest, XmlNamespaceManager nsmgr, XmlElement element)
+        {
+            string messageId = element.GetAttribute("message").Substring("$(string.".Length).TrimEnd(')');
+            var message = (XmlElement)manifest.SelectSingleNode($"//e:stringTable/e:string[@id='{messageId}']", nsmgr);
+            return message?.GetAttribute("value");
         }
 
         private static unsafe byte[] CreateRecursiveStructDagEventInfoBuffer()
