@@ -429,6 +429,61 @@ namespace TraceEventTests
             }
         }
 
+        /// <summary>
+        /// Test that ValidateEventInfo, which GetManifestForRegisteredProvider uses to skip malformed events, accepts a
+        /// TRACE_EVENT_INFO that fits and rejects one whose header or property array does not fit, or whose counts are invalid.
+        /// </summary>
+        [Fact]
+        public unsafe void ValidateEventInfo_RejectsHeaderOrPropertiesOutsideBuffer()
+        {
+            byte[] buffer = CreateSinglePropertyEventInfoBuffer();
+            fixed (byte* eventInfoBuffer = buffer)
+            {
+                var eventInfo = (RegisteredTraceEventParser.TRACE_EVENT_INFO*)eventInfoBuffer;
+                Assert.True(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, buffer.Length));
+
+                // The header does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, EventInfoPropertyArrayOffset - 1));
+
+                // The property array does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, EventInfoPropertyArrayOffset + EventPropertyInfoSize - 1));
+
+                // More top-level properties than properties.
+                eventInfo->TopLevelPropertyCount = 2;
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, buffer.Length));
+
+                // A negative property count.
+                eventInfo->TopLevelPropertyCount = 0;
+                eventInfo->PropertyCount = -1;
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, buffer.Length));
+            }
+        }
+
+        /// <summary>
+        /// Test that ValidateMapInfo, which GetManifestForRegisteredProvider uses to skip malformed maps, accepts an
+        /// EVENT_MAP_INFO that fits and rejects one whose header or entry array does not fit, or whose entry count is negative.
+        /// </summary>
+        [Fact]
+        public unsafe void ValidateMapInfo_RejectsHeaderOrEntriesOutsideBuffer()
+        {
+            byte[] buffer = CreateMapInfoBuffer();
+            fixed (byte* eventMapBuffer = buffer)
+            {
+                var eventMap = (RegisteredTraceEventParser.EVENT_MAP_INFO*)eventMapBuffer;
+                Assert.True(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, buffer.Length));
+
+                // The header does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, EventMapInfoEntryArrayOffset - 1));
+
+                // The entry array does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, EventMapInfoEntryArrayOffset + EventMapEntrySize - 1));
+
+                // A negative entry count.
+                eventMap->EntryCount = -1;
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, buffer.Length));
+            }
+        }
+
         [Fact]
         public unsafe void EmbeddedTdhMetadataParser_ValidatesStructRecursionDepth()
         {
