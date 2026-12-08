@@ -544,10 +544,12 @@ namespace ETWManifest
             }
 
             var inputDepth = reader.Depth;
+            // Set at an array of structs, after which no fields are read.
+            bool fieldsEnded = false;
             reader.Read();      // Advance to children
             while (inputDepth < reader.Depth)
             {
-                if (reader.NodeType == XmlNodeType.Element)
+                if (reader.NodeType == XmlNodeType.Element && !fieldsEnded)
                 {
                     switch (reader.Name)
                     {
@@ -559,13 +561,24 @@ namespace ETWManifest
                                 var countField = reader.GetAttribute("count");
                                 var lengthField = reader.GetAttribute("length");
                                 // A binary's size is its length, so a field holding the length takes precedence over a count.
-                                int fixedLength;
-                                if (inTypeStr == "win:Binary" && lengthField != null && !int.TryParse(lengthField, out fixedLength))
+                                if (inTypeStr == "win:Binary" && lengthField != null && !int.TryParse(lengthField, out _))
                                 {
                                     countField = lengthField;
                                 }
                                 countField = countField ?? lengthField;
                                 template.Add(new Field(name, inTypeStr, mapId, countField));
+                            }
+                            break;
+                        case "struct":
+                            {
+                                // A struct's members are read as single fields, which is right for one struct but would put
+                                // every field after an array of structs at the wrong offset, so the template ends there.
+                                string structCount = reader.GetAttribute("count");
+                                if (structCount != null && structCount != "1")
+                                {
+                                    Debug.WriteLine("Skipping struct array {0} and the fields after it", reader.GetAttribute("name"));
+                                    fieldsEnded = true;
+                                }
                             }
                             break;
                         default:

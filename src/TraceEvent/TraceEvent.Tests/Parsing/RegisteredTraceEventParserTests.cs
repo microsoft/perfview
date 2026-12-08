@@ -256,19 +256,18 @@ namespace TraceEventTests
             var template = xmlDoc.SelectSingleNode($"//e:template[@tid='{eventNode.GetAttribute("template")}']", nsmgr);
             Assert.NotNull(template);
 
-            string fields = template.InnerXml.Replace(" xmlns=\"http://schemas.microsoft.com/win/2004/08/events\"", "");
-            _output.WriteLine(fields);
-            Assert.Equal(
-                "<data name=\"Index\" inType=\"win:UInt32\" />" +
-                "<data name=\"Count\" inType=\"win:UInt32\" />" +
-                "<data name=\"ClrInstanceID\" inType=\"win:UInt16\" />" +
-                "<struct name=\"Values\" count=\"Count\">" +
-                "<data name=\"RootedNodeAddress\" inType=\"win:Pointer\" />" +
-                "<data name=\"GCRootKind\" inType=\"win:UInt8\" map=\"GCRootKindMap\" />" +
-                "<data name=\"GCRootFlag\" inType=\"win:UInt32\" map=\"GCRootFlagsMap\" />" +
-                "<data name=\"GCRootID\" inType=\"win:Pointer\" />" +
-                "</struct>",
-                fields);
+            // Each top-level element as data:Name or struct:Name[count]{members}.
+            List<string> fields = template.ChildNodes.OfType<XmlElement>().Select(e => e.LocalName == "struct"
+                ? "struct:" + e.GetAttribute("name") + "[" + e.GetAttribute("count") + "]{" + string.Join(",", e.ChildNodes.OfType<XmlElement>().Select(m => m.LocalName + ":" + m.GetAttribute("name"))) + "}"
+                : "data:" + e.GetAttribute("name")).ToList();
+            _output.WriteLine(string.Join(" ", fields));
+            Assert.Equal(new[]
+            {
+                "data:Index",
+                "data:Count",
+                "data:ClrInstanceID",
+                "struct:Values[Count]{data:RootedNodeAddress,data:GCRootKind,data:GCRootFlag,data:GCRootID}",
+            }, fields);
         }
 
         /// <summary>

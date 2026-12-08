@@ -385,9 +385,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     int nextMember = 0;
                                     int memberEnd = 0;
                                     bool inStruct = false;
-                                    // Struct members follow the top-level properties, each struct's after the previous one's,
-                                    // so a struct whose members start before this overlaps another struct or the top level.
-                                    int firstFreeMember = eventInfo->TopLevelPropertyCount;
                                     while (true)
                                     {
                                         int j;
@@ -514,13 +511,14 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                                         if (isStruct)
                                         {
-                                            // eventman.xsd allows a struct only data members (at least one), which TDH places
-                                            // after the top-level properties, and a count but no length, so anything else is
-                                            // malformed.
+                                            // eventman.xsd allows a struct only data members (at least one) and a count but no
+                                            // length.  TDH places the members after the top-level properties, each struct's after
+                                            // the previous one's.  Anything else, such as overlapping members, is malformed.
                                             int memberStart = propertyInfo->StructStartIndex;
                                             int memberCount = propertyInfo->NumOfStructMembers;
                                             if (inStruct || (propertyInfo->Flags & (PROPERTY_FLAGS.ParamLength | PROPERTY_FLAGS.ParamFixedLength)) != 0 ||
-                                                memberStart < firstFreeMember || memberCount == 0 || memberCount > eventInfo->PropertyCount - memberStart)
+                                                memberStart < Math.Max(memberEnd, eventInfo->TopLevelPropertyCount) ||
+                                                memberCount == 0 || memberCount > eventInfo->PropertyCount - memberStart)
                                             {
                                                 templateWritten = false;
                                                 break;
@@ -535,7 +533,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                                             nextMember = memberStart;
                                             memberEnd = memberStart + memberCount;
-                                            firstFreeMember = memberEnd;
                                             inStruct = true;
                                             continue;
                                         }
@@ -1728,9 +1725,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
 
             // Normally Count is 1 (thus every field in an array, it is just that most array have fixed size of 1)
-            public ushort CountOrCountIndex;                // Flags & ParamFixedLength determines if it count, otherwise countIndex 
+            public ushort CountOrCountIndex;                // With ParamCount, the index of the property holding the count; otherwise the count (ParamFixedCount marks a fixed-size array)
                                                             // Normally Length is the size of InType (thus is fixed), but can be variable for blobs.
-            public ushort LengthOrLengthIndex;              // Flags & ParamLength determines if it lengthIndex otherwise it is the length InType
+            public ushort LengthOrLengthIndex;              // With ParamLength, the index of the property holding the length; otherwise the length (ParamFixedLength marks a fixed length)
             public int Reserved;
         }
 
@@ -1744,7 +1741,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             WbemXmlFragment = 0x8,
             ParamFixedLength = 0x10,
             ParamFixedCount = 0x20,
-            HasTags = 0x40,
             HasCustomSchema = 0x80
         }
 

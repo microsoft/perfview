@@ -443,6 +443,48 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public void ParseProviderEvents_StructArray_StopsAtTheArray()
+        {
+            // Count structs of A and B.  Reading A and B once would put After at the wrong offset.
+            string manifest =
+                "<instrumentationManifest xmlns=\"http://schemas.microsoft.com/win/2004/08/events\">" +
+                "  <instrumentation>" +
+                "    <events>" +
+                "      <provider name=\"Contoso.Provider\" guid=\"" + Guid.NewGuid() + "\">" +
+                "        <events>" +
+                "          <event value=\"1\" symbol=\"MyEvent\" template=\"MyEventArgs\" />" +
+                "        </events>" +
+                "        <templates>" +
+                "          <template tid=\"MyEventArgs\">" +
+                "            <data name=\"Count\" inType=\"win:UInt32\" />" +
+                "            <struct name=\"Values\" count=\"Count\">" +
+                "              <data name=\"A\" inType=\"win:UInt32\" />" +
+                "              <data name=\"B\" inType=\"win:UInt64\" />" +
+                "            </struct>" +
+                "            <data name=\"After\" inType=\"win:UInt32\" />" +
+                "          </template>" +
+                "        </templates>" +
+                "      </provider>" +
+                "    </events>" +
+                "  </instrumentation>" +
+                "</instrumentationManifest>";
+
+            var providerManifest = new ProviderManifest(new MemoryStream(Encoding.UTF8.GetBytes(manifest)));
+            DynamicTraceEventData template = null;
+            providerManifest.ParseProviderEvents(t =>
+            {
+                if ((int)t.ID == 1)
+                {
+                    template = t;
+                }
+                return EventFilterResponse.AcceptEvent;
+            }, false);
+
+            Assert.NotNull(template);
+            Assert.Equal(new[] { "Count" }, template.payloadNames);
+        }
+
+        [Fact]
         public void ParseProviderEvents_BinaryArrayWithCountField_StopsAtTheArray()
         {
             // Count blobs of Len bytes each.  Reading one blob of Len bytes would put After at the wrong offset.

@@ -154,6 +154,19 @@ namespace TraceParserGen.Tests
             Assert.Contains("public byte[] Blob { get { return GetByteArrayAt(4, Len); } }", content);
         }
 
+        [Fact]
+        public void StructArray_EndsTheTemplate()
+        {
+            // The struct's members would describe one element of the array, and the fields after it would be at the
+            // wrong offset, so the template ends at the array.
+            string content = GenerateParserFromManifest("StructArray.manifest.xml");
+
+            Assert.Contains("public int Count { get { return GetInt32At(0); } }", content);
+            Assert.DoesNotContain(" Address { get", content);
+            Assert.DoesNotContain(" Kind { get", content);
+            Assert.DoesNotContain(" After { get", content);
+        }
+
         #endregion
 
         #region Multi-type manifest tests

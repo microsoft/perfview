@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events">
+  <instrumentation xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events">
+
+    <events xmlns="http://schemas.microsoft.com/win/2004/08/events">
+      <provider name="StructArrayProvider"
+                guid="{7A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9}"
+                symbol="STRUCT_ARRAY_PROVIDER">
+
+        <tasks>
+          <task name="Roots" value="1" />
+        </tasks>
+
+        <templates>
+          <template tid="RootFields">
+            <data name="Count" inType="win:UInt32" />
+            <struct name="Values" count="Count">
+              <data name="Address" inType="win:Pointer" />
+              <data name="Kind" inType="win:UInt8" />
+            </struct>
+            <data name="After" inType="win:UInt32" />
+          </template>
+        </templates>
+
+        <events>
+          <event value="1"
+                 symbol="RootsEvent"
+                 task="Roots"
+                 template="RootFields"
+                 level="win:Informational" />
+        </events>
+
+      </provider>
+    </events>
+  </instrumentation>
+</instrumentationManifest>
