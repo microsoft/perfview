@@ -1,4 +1,4 @@
-﻿//     Copyright (c) Microsoft Corporation.  All rights reserved.
+//     Copyright (c) Microsoft Corporation.  All rights reserved.
 using FastSerialization;
 using Microsoft.Diagnostics.Tracing.Compatibility;
 using Microsoft.Diagnostics.Tracing.Session;
@@ -296,7 +296,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                                 if ((options & ManifestGenerationOptions.IncludeChannels) != 0)
                                 {
-                                    RefreshProvidersIfMissing(providerGuid);
                                     channels = GetEventLogChannels(providerGuid);
                                 }
                             }
@@ -852,6 +851,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 // manifest. TDH can also list the GUID under a MOF name (RmClient_RestartManager for
                 // Microsoft-Windows-RestartManager). No other name is tried, since it could open a different provider's
                 // publisher.
+                // TdhEnumerateProviders failures throw, not return; the manifest is then still written, without the
+                // Event Log details.
                 string publisherName;
                 try
                 {
@@ -859,26 +860,33 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 }
                 catch (Exception)
                 {
-                    // TdhEnumerateProviders failed (it throws, not returns); the manifest is still written, without
-                    // the Event Log details.
-                    return IntPtr.Zero;
+                    publisherName = null;
                 }
 
-                if (publisherName == null)
+                IntPtr publisherMetadata = OpenEventLogPublisher(publisherName, providerGuid);
+                if (publisherMetadata != IntPtr.Zero)
+                {
+                    return publisherMetadata;
+                }
+
+                // The name was looked up when this process first enumerated the providers, so the provider may have
+                // been registered, or registered under another name, since.
+                string currentName;
+                try
+                {
+                    currentName = TraceEventProviders.GetCurrentManifestProviderName(providerGuid);
+                }
+                catch (Exception)
                 {
                     return IntPtr.Zero;
                 }
 
-                IntPtr publisherMetadata = EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
-                if (publisherMetadata != IntPtr.Zero && GetPublisherGuid(publisherMetadata) != providerGuid)
+                if (string.Equals(currentName, publisherName, StringComparison.OrdinalIgnoreCase))
                 {
-                    // The name was looked up when this process first enumerated the providers, so it may now belong to
-                    // another publisher.
-                    EvtClose(publisherMetadata);
                     return IntPtr.Zero;
                 }
 
-                return publisherMetadata;
+                return OpenEventLogPublisher(currentName, providerGuid);
             }
             catch (DllNotFoundException)
             {
@@ -888,6 +896,25 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             {
                 return IntPtr.Zero;
             }
+        }
+
+        // Opens the Event Log publisher 'publisherName' if its GUID is 'providerGuid', or returns IntPtr.Zero.
+        private static IntPtr OpenEventLogPublisher(string publisherName, Guid providerGuid)
+        {
+            if (publisherName == null)
+            {
+                return IntPtr.Zero;
+            }
+
+            IntPtr publisherMetadata = EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
+            if (publisherMetadata != IntPtr.Zero && GetPublisherGuid(publisherMetadata) != providerGuid)
+            {
+                // The name now belongs to another publisher.
+                EvtClose(publisherMetadata);
+                return IntPtr.Zero;
+            }
+
+            return publisherMetadata;
         }
 
         // The GUID of a publisher metadata handle, or Guid.Empty if it cannot be read.
@@ -1011,35 +1038,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
 
             return sb?.ToString() ?? s;
-        }
-
-        /// <summary>
-        /// Enumerates the providers again if 'providerGuid', whose manifest TDH has, is missing from the provider list,
-        /// which is enumerated once per process and so misses providers registered since. Done at most once per provider.
-        /// </summary>
-        private static void RefreshProvidersIfMissing(Guid providerGuid)
-        {
-            try
-            {
-                if (TraceEventProviders.GetManifestProviderName(providerGuid) != null)
-                {
-                    return;
-                }
-
-                lock (s_refreshedProviders)
-                {
-                    if (!s_refreshedProviders.Add(providerGuid))
-                    {
-                        return;
-                    }
-                }
-
-                TraceEventProviders.RefreshProviders();
-            }
-            catch (Exception)
-            {
-                // TdhEnumerateProviders failed (it throws, not returns); OpenEventLogPublisher then finds no publisher.
-            }
         }
 
         /// <summary>
@@ -2051,9 +2049,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
         // win:EventlogClassic in winmeta.xml: events that keep their Event Log (ReportEvent) message ids.
         private const ulong WINEVENT_KEYWORD_EVENTLOG_CLASSIC = 0x80000000000000;
-
-        // Providers that RefreshProvidersIfMissing has enumerated the providers again for.
-        private static readonly HashSet<Guid> s_refreshedProviders = new HashSet<Guid>();
 
         // EVT_PUBLISHER_METADATA_PROPERTY_ID (winevt.h)
         private const int PublisherMetadataPublisherGuid = 0;

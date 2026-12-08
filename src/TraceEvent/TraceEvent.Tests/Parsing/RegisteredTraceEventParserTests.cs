@@ -256,27 +256,43 @@ namespace TraceEventTests
         }
 
         /// <summary>
-        /// Test that a provider registered after the provider list was enumerated still gets its channels. The list is
-        /// enumerated once per process; here it is replaced by one without Microsoft-Windows-TaskScheduler, as it would
-        /// be had TaskScheduler's manifest been registered later.
+        /// Test that a provider still gets its channels when the provider list, which is enumerated once per process,
+        /// is stale. Microsoft-Windows-TaskScheduler's entry is replaced as it would be had its manifest been
+        /// registered later (no entry), or re-registered under another name (another publisher's name, or a name no
+        /// publisher has). The list itself is left unchanged.
         /// </summary>
         [WindowsFact]
-        public void GetManifestForRegisteredProvider_IncludesChannelsOfProviderRegisteredLater()
+        public void GetManifestForRegisteredProvider_IncludesChannelsWhenProviderListIsStale()
         {
             var providerGuid = new Guid("de7b24ea-73c8-4a09-985d-5bdadcfa9017");    // Microsoft-Windows-TaskScheduler
             var field = typeof(TraceEventSession).GetField("s_manifestProviderNames",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
             Assert.NotNull(field);
+            var current = TraceEventSession.ManifestProviderNames;
+            Assert.Equal("Microsoft-Windows-TaskScheduler", current[providerGuid]);
 
-            var stale = new Dictionary<Guid, string>(TraceEventSession.ManifestProviderNames);
-            Assert.True(stale.Remove(providerGuid), "Expected TaskScheduler to be registered with a manifest");
-            field.SetValue(null, stale);
-            Assert.Null(TraceEventProviders.GetManifestProviderName(providerGuid));
+            try
+            {
+                foreach (string staleName in new[] { null, "Microsoft-Windows-RestartManager", "Microsoft-Windows-TaskScheduler-Unregistered" })
+                {
+                    var stale = new Dictionary<Guid, string>(current);
+                    stale.Remove(providerGuid);
+                    if (staleName != null)
+                    {
+                        stale[providerGuid] = staleName;
+                    }
+                    field.SetValue(null, stale);
 
-            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerGuid, ManifestGenerationOptions.IncludeChannels);
+                    string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerGuid, ManifestGenerationOptions.IncludeChannels);
 
-            Assert.Contains("name=\"Microsoft-Windows-TaskScheduler/Operational\"", manifest);
-            Assert.Equal("Microsoft-Windows-TaskScheduler", TraceEventProviders.GetManifestProviderName(providerGuid));
+                    Assert.True(manifest.Contains("name=\"Microsoft-Windows-TaskScheduler/Operational\""), $"No channels with the cached name {staleName ?? "missing"}");
+                    Assert.Equal(staleName, TraceEventProviders.GetManifestProviderName(providerGuid));
+                }
+            }
+            finally
+            {
+                field.SetValue(null, current);
+            }
         }
 
         /// <summary>
