@@ -1663,9 +1663,9 @@ namespace Microsoft.Diagnostics.Tracing.Session
         }
 
         /// <summary>
-        /// Enumerates the providers registered on the system now. Fills 'providersByName' with every provider's names
-        /// and GUIDs, and 'manifestProviderNames' with the name each provider registered with a manifest is registered
-        /// under with it.
+        /// Enumerates the providers registered on the system now. Fills 'providersByName' (if not null) with every
+        /// provider's names and GUIDs, and 'manifestProviderNames' with the name each provider registered with a
+        /// manifest is registered under with it.
         /// </summary>
         internal static void EnumerateProviders(SortedDictionary<string, Guid> providersByName, Dictionary<Guid, string> manifestProviderNames)
         {
@@ -1689,13 +1689,25 @@ namespace Microsoft.Diagnostics.Tracing.Session
                     hr = TraceEventNativeMethods.TdhEnumerateProviders(providersDesc, ref buffSize);
                     if (hr == 0)
                     {
-                        if (providersDesc != null)
+                        // The bytes TDH returned; the provider array and names must lie within them.
+                        int length = Math.Min(buffSize, buffer?.Length ?? 0);
+                        if (providersDesc != null && length >= sizeof(TraceEventNativeMethods.PROVIDER_ENUMERATION_INFO))
                         {
                             var providers = (TraceEventNativeMethods.TRACE_PROVIDER_INFO*)&providersDesc[1];
-                            for (int i = 0; i < providersDesc->NumberOfProviders; i++)
+                            int count = Math.Min(providersDesc->NumberOfProviders,
+                                (length - sizeof(TraceEventNativeMethods.PROVIDER_ENUMERATION_INFO)) / sizeof(TraceEventNativeMethods.TRACE_PROVIDER_INFO));
+                            for (int i = 0; i < count; i++)
                             {
-                                var name = new string((char*)&bufferPtr[providers[i].ProviderNameOffset]);
-                                providersByName[name] = providers[i].ProviderGuid;
+                                string name;
+                                if (!RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(bufferPtr, providers[i].ProviderNameOffset, length, out name) || name == null)
+                                {
+                                    continue;
+                                }
+
+                                if (providersByName != null)
+                                {
+                                    providersByName[name] = providers[i].ProviderGuid;
+                                }
 
                                 // A provider can be listed once per schema source, under different names (e.g.
                                 // the MOF provider RmClient_RestartManager is Microsoft-Windows-RestartManager).
@@ -3059,7 +3071,7 @@ namespace Microsoft.Diagnostics.Tracing.Session
         internal static string GetCurrentManifestProviderName(Guid providerGuid)
         {
             var manifestProviderNames = new Dictionary<Guid, string>();
-            TraceEventSession.EnumerateProviders(new SortedDictionary<string, Guid>(StringComparer.OrdinalIgnoreCase), manifestProviderNames);
+            TraceEventSession.EnumerateProviders(null, manifestProviderNames);
             string name;
             manifestProviderNames.TryGetValue(providerGuid, out name);
             return name;
