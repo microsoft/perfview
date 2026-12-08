@@ -195,8 +195,9 @@ namespace TraceEventTests
         /// <summary>
         /// Test that the Event Log channels are declared and that each event refers to its own channel.
         /// Microsoft-Windows-TaskScheduler imports System, declares Microsoft-Windows-TaskScheduler/Operational
-        /// (value 16), and logs event 100 to Operational. Each event's channel (which the manifest takes from TDH) is
-        /// also compared with the channel the Event Log API (wevtapi) gives the same Id and Version. Without
+        /// (value 16), and logs event 100 to Operational. The declared and imported channels' paths and values are
+        /// compared with the channel references the Event Log API (wevtapi) reports for the publisher, and each
+        /// event's channel with the channel wevtapi gives the same Id and Version. Without
         /// ManifestGenerationOptions.IncludeChannels, the manifest has no channels.
         /// </summary>
         [WindowsFact]
@@ -205,9 +206,12 @@ namespace TraceEventTests
             const string providerName = "Microsoft-Windows-TaskScheduler";
             const string operationalChid = "Microsoft_Windows_TaskScheduler_Operational";
 
-            string withoutChannels = RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerName);
-            Assert.DoesNotContain("<channels>", withoutChannels);
-            Assert.DoesNotContain(" channel=", withoutChannels);
+            var withoutChannels = new XmlDocument();
+            withoutChannels.LoadXml(RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerName));
+            var withoutNsmgr = new XmlNamespaceManager(withoutChannels.NameTable);
+            withoutNsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+            Assert.Null(withoutChannels.SelectSingleNode("//e:channels", withoutNsmgr));
+            Assert.Null(withoutChannels.SelectSingleNode("//e:events/e:event[@channel]", withoutNsmgr));
 
             string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerName, ManifestGenerationOptions.IncludeChannels);
 
@@ -229,25 +233,36 @@ namespace TraceEventTests
             Assert.True(event100.HasAttribute("channel"), "Expected event 100 to have a channel");
             Assert.Equal(operationalChid, event100.GetAttribute("channel"));
 
-            // chid -> channel value. An imported channel has no value attribute; its value is fixed by winmeta.xml.
-            var importedValues = new Dictionary<string, uint> { { "System", 8 }, { "Application", 9 }, { "Security", 10 } };
+            // The channels and their values must be exactly those the publisher's Event Log registration references.
+            // chid -> channel value; an imported channel has no value attribute, so its value comes from the registration.
+            Dictionary<string, uint> references = GetEventLogChannelReferences(providerName);
             var channelValues = new Dictionary<string, uint>();
+            var channelPaths = new List<string>();
             foreach (XmlElement channel in doc.SelectNodes("//e:channels/*", nsmgr))
             {
                 _output.WriteLine($"{channel.LocalName} {Attributes(channel)}");
-                uint value = channel.LocalName == "importChannel" ? importedValues[channel.GetAttribute("name")] : uint.Parse(channel.GetAttribute("value"));
-                channelValues.Add(channel.GetAttribute("chid"), value);
+                string path = channel.GetAttribute("name");
+                Assert.True(references.ContainsKey(path), $"{path} is not one of the publisher's channels");
+                if (channel.LocalName == "channel")
+                {
+                    Assert.Equal(references[path].ToString(), channel.GetAttribute("value"));
+                }
+                channelPaths.Add(path);
+                channelValues.Add(channel.GetAttribute("chid"), references[path]);
             }
+            Assert.Equal(references.Keys.OrderBy(p => p, StringComparer.Ordinal), channelPaths.OrderBy(p => p, StringComparer.Ordinal));
 
             // Event "Id/Version" -> channel value, 0 for an event without a channel.
             var manifestChannels = new Dictionary<string, uint>();
             foreach (XmlElement evt in doc.SelectNodes("//e:events/e:event", nsmgr))
             {
                 uint value = evt.HasAttribute("channel") ? channelValues[evt.GetAttribute("channel")] : 0;
-                manifestChannels.Add(evt.GetAttribute("value") + "/" + evt.GetAttribute("version"), value);
+                string key = evt.GetAttribute("value") + "/" + evt.GetAttribute("version");
+                Assert.False(manifestChannels.ContainsKey(key), $"Two manifest events are {key}; the test keys events by Id/Version");
+                manifestChannels.Add(key, value);
             }
 
-            Dictionary<string, EventLogEvent> eventLogEvents = GetEventLogEvents(providerName, includeMessages: false);
+            Dictionary<string, EventLogEvent> eventLogEvents = GetEventLogEvents(providerName, includeChannels: true, includeMessages: false);
             _output.WriteLine($"{providerName}: {manifestChannels.Count} events in the manifest, {eventLogEvents.Count} in the Event Log API, " +
                 $"{manifestChannels.Values.Count(v => v != 0)} with a channel");
             Assert.Equal(
@@ -352,10 +367,12 @@ namespace TraceEventTests
                 var match = Regex.Match(evt.GetAttribute("message"), @"^\$\(string\.(.*)\)$");
                 Assert.True(match.Success, "Unexpected message reference " + evt.GetAttribute("message"));
                 Assert.True(strings.ContainsKey(match.Groups[1].Value), "Missing string " + match.Groups[1].Value);
-                manifestMessages.Add(evt.GetAttribute("value") + "/" + evt.GetAttribute("version"), strings[match.Groups[1].Value]);
+                string key = evt.GetAttribute("value") + "/" + evt.GetAttribute("version");
+                Assert.False(manifestMessages.ContainsKey(key), $"Two manifest events are {key}; the test keys events by Id/Version");
+                manifestMessages.Add(key, strings[match.Groups[1].Value]);
             }
 
-            var eventLogMessages = GetEventLogEvents(providerName, includeMessages: true)
+            var eventLogMessages = GetEventLogEvents(providerName, includeChannels: false, includeMessages: true)
                 .Where(e => e.Value.Message != null)
                 .ToDictionary(e => e.Key, e => e.Value.Message);
             _output.WriteLine($"{providerName}: {manifestMessages.Count} events with messages in the manifest, {eventLogMessages.Count} in the Event Log API");
@@ -954,10 +971,10 @@ namespace TraceEventTests
         }
 
         /// <summary>
-        /// Each event of 'publisherName' as the Event Log API (wevtapi) describes it, keyed by "Id/Version". Messages
-        /// are formatted only if 'includeMessages'.
+        /// Each event of 'publisherName' as the Event Log API (wevtapi) describes it, keyed by "Id/Version". Channels
+        /// are read only if 'includeChannels', and messages formatted only if 'includeMessages'.
         /// </summary>
-        private static Dictionary<string, EventLogEvent> GetEventLogEvents(string publisherName, bool includeMessages)
+        private static Dictionary<string, EventLogEvent> GetEventLogEvents(string publisherName, bool includeChannels, bool includeMessages)
         {
             const int EvtEventMetadataEventID = 0;
             const int EvtEventMetadataEventVersion = 1;
@@ -993,7 +1010,10 @@ namespace TraceEventTests
                         uint id = GetEventMetadataUInt32(eventMetadata, EvtEventMetadataEventID);
                         uint version = GetEventMetadataUInt32(eventMetadata, EvtEventMetadataEventVersion);
                         var evt = new EventLogEvent();
-                        evt.Channel = GetEventMetadataUInt32(eventMetadata, EvtEventMetadataEventChannel);
+                        if (includeChannels)
+                        {
+                            evt.Channel = GetEventMetadataUInt32(eventMetadata, EvtEventMetadataEventChannel);
+                        }
 
                         uint messageId = includeMessages ? GetEventMetadataUInt32(eventMetadata, EvtEventMetadataEventMessageID) : NoMessage;
                         if (messageId != NoMessage)
@@ -1012,7 +1032,9 @@ namespace TraceEventTests
                             evt.Message = buffer.ToString();
                         }
 
-                        events.Add(id + "/" + version, evt);
+                        string key = id + "/" + version;
+                        Assert.False(events.ContainsKey(key), $"Two Event Log events are {key}; the tests key events by Id/Version");
+                        events.Add(key, evt);
                     }
                     finally
                     {
@@ -1030,6 +1052,61 @@ namespace TraceEventTests
             }
 
             return events;
+        }
+
+        /// <summary>
+        /// The channels 'publisherName''s Event Log registration references (declared or imported), as the Event Log
+        /// API (wevtapi) reports them: channel path -> channel value.
+        /// </summary>
+        private static Dictionary<string, uint> GetEventLogChannelReferences(string publisherName)
+        {
+            const int PublisherMetadataChannelReferences = 6;
+            const int PublisherMetadataChannelReferencePath = 7;
+            const int PublisherMetadataChannelReferenceID = 9;
+            const int EvtVarTypeString = 1;
+            const int EvtVarTypeUInt32 = 8;
+            const int EvtVarTypeEvtHandle = 32;
+            const int BufferSize = 1024;
+
+            var references = new Dictionary<string, uint>();
+            IntPtr publisher = EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
+            Assert.True(publisher != IntPtr.Zero, $"EvtOpenPublisherMetadata({publisherName}) failed: {Marshal.GetLastWin32Error()}");
+            IntPtr buffer = Marshal.AllocHGlobal(BufferSize);
+            IntPtr array = IntPtr.Zero;
+            try
+            {
+                int used;
+                Assert.True(EvtGetPublisherMetadataProperty(publisher, PublisherMetadataChannelReferences, 0, BufferSize, buffer, out used),
+                    $"EvtGetPublisherMetadataProperty(ChannelReferences) failed: {Marshal.GetLastWin32Error()}");
+                Assert.Equal(EvtVarTypeEvtHandle, Marshal.ReadInt32(buffer, 12));
+                array = Marshal.ReadIntPtr(buffer);
+
+                int count;
+                Assert.True(EvtGetObjectArraySize(array, out count), $"EvtGetObjectArraySize failed: {Marshal.GetLastWin32Error()}");
+                for (int i = 0; i < count; i++)
+                {
+                    Assert.True(EvtGetObjectArrayProperty(array, PublisherMetadataChannelReferencePath, i, 0, BufferSize, buffer, out used),
+                        $"EvtGetObjectArrayProperty(Path, {i}) failed: {Marshal.GetLastWin32Error()}");
+                    Assert.Equal(EvtVarTypeString, Marshal.ReadInt32(buffer, 12));
+                    string path = Marshal.PtrToStringUni(Marshal.ReadIntPtr(buffer));
+
+                    Assert.True(EvtGetObjectArrayProperty(array, PublisherMetadataChannelReferenceID, i, 0, BufferSize, buffer, out used),
+                        $"EvtGetObjectArrayProperty(ID, {i}) failed: {Marshal.GetLastWin32Error()}");
+                    Assert.Equal(EvtVarTypeUInt32, Marshal.ReadInt32(buffer, 12));
+                    references.Add(path, (uint)Marshal.ReadInt32(buffer));
+                }
+            }
+            finally
+            {
+                if (array != IntPtr.Zero)
+                {
+                    EvtClose(array);
+                }
+                Marshal.FreeHGlobal(buffer);
+                EvtClose(publisher);
+            }
+
+            return references;
         }
 
         // Reads an EvtVarTypeUInt32 property of an event metadata handle. EVT_VARIANT is an 8-byte value union, then
@@ -1055,6 +1132,15 @@ namespace TraceEventTests
 
         [DllImport("wevtapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr EvtOpenPublisherMetadata(IntPtr session, string publisherId, string logFilePath, int locale, int flags);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetPublisherMetadataProperty(IntPtr publisherMetadata, int propertyId, int flags, int bufferSize, IntPtr buffer, out int bufferUsed);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetObjectArraySize(IntPtr objectArray, out int objectArraySize);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetObjectArrayProperty(IntPtr objectArray, int propertyId, int arrayIndex, int flags, int bufferSize, IntPtr buffer, out int bufferUsed);
 
         [DllImport("wevtapi.dll", SetLastError = true)]
         private static extern IntPtr EvtOpenEventMetadataEnum(IntPtr publisherMetadata, int flags);

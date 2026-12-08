@@ -582,8 +582,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             if (TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->EventMessageOffset, eventInfoSize, out message) &&
                                 message != null)
                             {
-                                // TDH appends a space to the manifest's message. That is observed, not documented: it did for all but 4
-                                // of the 41827 messages on Windows 11 26200.
+                                // TDH appends a space to most manifest messages, including those that already end in one. That is
+                                // observed, not documented.
                                 if (message.EndsWith(" ", StringComparison.Ordinal))
                                 {
                                     message = message.Substring(0, message.Length - 1);
@@ -889,7 +889,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 }
 
                 // The name was looked up when this process first enumerated the providers, so the provider may have
-                // been registered, or registered under another name, since.
+                // been registered, or registered under another name, since. Nothing is cached, so each such call
+                // enumerates every provider again.
                 string currentName;
                 try
                 {
@@ -928,7 +929,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             IntPtr publisherMetadata = EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
             if (publisherMetadata != IntPtr.Zero && GetPublisherGuid(publisherMetadata) != providerGuid)
             {
-                // The name now belongs to another publisher.
+                // The publisher is another provider's, or its GUID cannot be read.
                 EvtClose(publisherMetadata);
                 return IntPtr.Zero;
             }
@@ -1108,8 +1109,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// event descriptors, or null if the provider is not a registered Event Log publisher or wevtapi cannot read it.
         /// </summary>
         /// <remarks>
-        /// TDH reports only a channel's display name (TaskScheduler's Operational channel is just "Operational"), not
-        /// its path, type or whether it is imported, which a manifest needs to declare it.
+        /// TDH reports a channel's name from the provider's binary, not its type or whether it is imported, which a
+        /// manifest needs to declare it. The channels are read from the publisher's Event Log registration instead,
+        /// which is what the Event Log routes events by, and which can differ from the binary.
         /// </remarks>
         private static SortedDictionary<byte, ChannelInfo> GetEventLogChannels(Guid providerGuid)
         {
@@ -1256,7 +1258,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             public string Path;
             // Admin, Operational, Analytic or Debug; null for an imported channel.
             public string Type;
-            // An imported channel (System, Application, Security) is declared by another manifest.
+            // An imported channel (such as System) is declared by another manifest.
             public bool Imported { get { return Type == null; } }
         }
 

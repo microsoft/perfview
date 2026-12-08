@@ -1790,20 +1790,17 @@ namespace Microsoft.Diagnostics.Tracing.Session
         {
             get
             {
-                if (s_manifestProviderNames == null)
+                var manifestProviderNames = s_manifestProviderNames;
+                if (manifestProviderNames == null)
                 {
                     // Built along with ProviderNameToGuid, under the same lock, so read it under the lock too.
                     lock (s_lock)
                     {
-                        if (s_manifestProviderNames == null)
-                        {
-                            _ = ProviderNameToGuid;
-                        }
-                        Debug.Assert(s_manifestProviderNames != null);
-                        return s_manifestProviderNames;
+                        _ = ProviderNameToGuid;
+                        manifestProviderNames = s_manifestProviderNames;
                     }
                 }
-                return s_manifestProviderNames;
+                return manifestProviderNames;
             }
         }
 
