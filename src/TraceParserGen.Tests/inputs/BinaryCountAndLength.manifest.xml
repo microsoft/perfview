@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events">
+  <instrumentation xmlns:xs="http://www.w3.org/2001/XMLSchema"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xmlns:win="http://manifests.microsoft.com/win/2004/08/windows/events">
+
+    <events xmlns="http://schemas.microsoft.com/win/2004/08/events">
+      <provider name="BinaryCountAndLengthProvider"
+                guid="{3F2B1C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D}"
+                symbol="BINARY_COUNT_AND_LENGTH_PROVIDER">
+
+        <tasks>
+          <task name="Blobs" value="1" />
+        </tasks>
+
+        <templates>
+          <template tid="BlobFields">
+            <data name="Len" inType="win:UInt32" />
+            <data name="Blob" inType="win:Binary" count="16" length="Len" />
+          </template>
+        </templates>
+
+        <events>
+          <event value="1"
+                 symbol="BlobsEvent"
+                 task="Blobs"
+                 template="BlobFields"
+                 level="win:Informational" />
+        </events>
+
+      </provider>
+    </events>
+  </instrumentation>
+</instrumentationManifest>
