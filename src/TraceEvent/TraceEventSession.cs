@@ -3166,13 +3166,23 @@ namespace Microsoft.Diagnostics.Tracing.Session
                 throw new InvalidOperationException("Provider with ID " + providerGuid.ToString() + " not found.");
             }
 
+            // The header and every entry must be in the 'buffSize' bytes TDH returned.
+            int headerSize = sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY);
+            if (!RegisteredTraceEventParser.TdhEventParser.ValidateRange(buffSize, 0, headerSize) ||
+                !RegisteredTraceEventParser.TdhEventParser.ValidateRange(buffSize, headerSize, (long)fieldsDesc->NumberOfElements * sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFO)))
+            {
+                return ret;
+            }
+
             var fields = (TraceEventNativeMethods.PROVIDER_FIELD_INFO*)&fieldsDesc[1];
             for (int i = 0; i < fieldsDesc->NumberOfElements; i++)
             {
                 var field = new ProviderDataItem();
-                // An offset of 0 means there is no string (the buffer starts with the element count).
-                field.Name = fields[i].NameOffset == 0 ? string.Empty : new string((char*)&buffer[fields[i].NameOffset]);
-                field.Description = fields[i].DescriptionOffset == 0 ? string.Empty : new string((char*)&buffer[fields[i].DescriptionOffset]);
+                // An offset of 0 means there is no string (the buffer starts with the element count), and a string that
+                // is not within the buffer is treated the same way.
+                string name, description;
+                field.Name = RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(buffer, fields[i].NameOffset, buffSize, out name) && name != null ? name : string.Empty;
+                field.Description = RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(buffer, fields[i].DescriptionOffset, buffSize, out description) && description != null ? description : string.Empty;
                 field.Value = fields[i].Value;
                 ret.Add(field);
             }
