@@ -247,7 +247,7 @@ namespace TraceEventTests
                 manifestChannels.Add(evt.GetAttribute("value") + "/" + evt.GetAttribute("version"), value);
             }
 
-            Dictionary<string, EventLogEvent> eventLogEvents = GetEventLogEvents(providerName);
+            Dictionary<string, EventLogEvent> eventLogEvents = GetEventLogEvents(providerName, includeMessages: false);
             _output.WriteLine($"{providerName}: {manifestChannels.Count} events in the manifest, {eventLogEvents.Count} in the Event Log API, " +
                 $"{manifestChannels.Values.Count(v => v != 0)} with a channel");
             Assert.Equal(
@@ -355,7 +355,7 @@ namespace TraceEventTests
                 manifestMessages.Add(evt.GetAttribute("value") + "/" + evt.GetAttribute("version"), strings[match.Groups[1].Value]);
             }
 
-            var eventLogMessages = GetEventLogEvents(providerName)
+            var eventLogMessages = GetEventLogEvents(providerName, includeMessages: true)
                 .Where(e => e.Value.Message != null)
                 .ToDictionary(e => e.Key, e => e.Value.Message);
             _output.WriteLine($"{providerName}: {manifestMessages.Count} events with messages in the manifest, {eventLogMessages.Count} in the Event Log API");
@@ -908,9 +908,10 @@ namespace TraceEventTests
         }
 
         /// <summary>
-        /// Each event of 'publisherName' as the Event Log API (wevtapi) describes it, keyed by "Id/Version".
+        /// Each event of 'publisherName' as the Event Log API (wevtapi) describes it, keyed by "Id/Version". Messages
+        /// are formatted only if 'includeMessages'.
         /// </summary>
-        private static Dictionary<string, EventLogEvent> GetEventLogEvents(string publisherName)
+        private static Dictionary<string, EventLogEvent> GetEventLogEvents(string publisherName, bool includeMessages)
         {
             const int EvtEventMetadataEventID = 0;
             const int EvtEventMetadataEventVersion = 1;
@@ -948,7 +949,7 @@ namespace TraceEventTests
                         var evt = new EventLogEvent();
                         evt.Channel = GetEventMetadataUInt32(eventMetadata, EvtEventMetadataEventChannel);
 
-                        uint messageId = GetEventMetadataUInt32(eventMetadata, EvtEventMetadataEventMessageID);
+                        uint messageId = includeMessages ? GetEventMetadataUInt32(eventMetadata, EvtEventMetadataEventMessageID) : NoMessage;
                         if (messageId != NoMessage)
                         {
                             var buffer = new StringBuilder(1024);
