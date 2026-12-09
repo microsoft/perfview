@@ -1697,12 +1697,22 @@ namespace Microsoft.Diagnostics.Tracing.Session
                                     hr = TraceEventNativeMethods.TdhEnumerateProviders(providersDesc, ref buffSize);
                                     if (hr == 0)
                                     {
-                                        if (providersDesc != null)
+                                        // TDH sets the count and name offsets, so each is checked against the bytes TDH
+                                        // filled (at most the buffer's size) before use.
+                                        int filledSize = Math.Min(buffSize, buffer == null ? 0 : buffer.Length);
+                                        int providersOffset = sizeof(TraceEventNativeMethods.PROVIDER_ENUMERATION_INFO);
+                                        if (providersDesc != null && providersOffset <= filledSize &&
+                                            RegisteredTraceEventParser.TdhEventParser.ValidateRange(filledSize, providersOffset,
+                                                (long)providersDesc->NumberOfProviders * sizeof(TraceEventNativeMethods.TRACE_PROVIDER_INFO)))
                                         {
                                             var providers = (TraceEventNativeMethods.TRACE_PROVIDER_INFO*)&providersDesc[1];
                                             for (int i = 0; i < providersDesc->NumberOfProviders; i++)
                                             {
-                                                var name = new string((char*)&bufferPtr[providers[i].ProviderNameOffset]);
+                                                string name;
+                                                if (!RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(bufferPtr, providers[i].ProviderNameOffset, filledSize, out name) || name == null)
+                                                {
+                                                    continue;
+                                                }
                                                 providersByName[name] = providers[i].ProviderGuid;
 
                                                 // A provider can be listed once per schema source, under different names (e.g.
