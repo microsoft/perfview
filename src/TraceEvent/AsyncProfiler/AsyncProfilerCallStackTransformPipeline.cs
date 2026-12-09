@@ -30,9 +30,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             AsyncProfilerRuntimeSupport runtimeSupport = null,
             AsyncProfilerRuntimeResolver runtimeResolver = null,
             IReadOnlyList<AsyncProfilerCallStackPlacement> segmentPlacements = null,
-            Func<CodeAddressIndex, MethodIndex> methodOf = null)
+            Func<CodeAddressIndex, MethodIndex> methodOf = null,
+            Func<MethodIndex, bool> isCapturedV1Method = null)
         {
             TraceLog = traceLog;
+            m_isCapturedV1Method = isCapturedV1Method;
             Segments = segments;
             TimestampQpc = timestampQpc;
             m_classifyBoundary = classifyBoundary;
@@ -112,6 +114,42 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             }
 
             return TraceLog == null ? MethodIndex.Invalid : TraceLog.CodeAddresses.MethodIndex(codeAddress);
+        }
+
+        /// <summary>
+        /// True when the method appears in a V1 async call stack recorded for this process. Without a process-wide
+        /// resolver, only this sample's active call stacks are checked.
+        /// </summary>
+        internal bool IsCapturedV1Method(MethodIndex method)
+        {
+            if (method == MethodIndex.Invalid)
+            {
+                return false;
+            }
+
+            if (m_isCapturedV1Method != null)
+            {
+                return m_isCapturedV1Method(method);
+            }
+
+            foreach (AsyncProfilerCallStack segment in Segments)
+            {
+                AsyncProfilerCallStackFrames segmentFrames = segment.Frames;
+                if (segmentFrames.Kind != AsyncCallstackKind.StateMachineAsync)
+                {
+                    continue;
+                }
+
+                for (int i = 0; i < segmentFrames.FrameCount; i++)
+                {
+                    if (GetMethod(segmentFrames.CodeAddressAt(i)) == method)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            return false;
         }
 
         /// <summary>Checks that two physical addresses form a V2 dispatch pair from the same runtime.</summary>
@@ -547,6 +585,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         private readonly AsyncProfilerRuntimeResolver m_runtimeResolver;
         private readonly IReadOnlyList<AsyncProfilerCallStackPlacement> m_segmentPlacements;
         private readonly Func<CodeAddressIndex, MethodIndex> m_methodOf;
+        private readonly Func<MethodIndex, bool> m_isCapturedV1Method;
 
         #endregion
     }

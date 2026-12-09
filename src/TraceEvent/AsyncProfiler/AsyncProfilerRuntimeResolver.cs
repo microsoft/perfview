@@ -51,7 +51,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 }
 
                 m_runtimeFlavors.TryGetValue(coreLibIndex, out RuntimeSku flavor);
-                support = AsyncProfilerRuntimeSupport.Select(module.FileVersion, module.ProductVersion, flavor);
+                support = SelectHostModuleSupport(module, GetHostModuleOwner(moduleIndex), flavor);
                 m_supports.Add(coreLibIndex, support);
             }
 
@@ -147,6 +147,41 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         #region private
 
+        private AsyncProfilerRuntimeSupport SelectHostModuleSupport(TraceModuleFile coreLib, ModuleFileIndex owner, RuntimeSku flavor)
+        {
+            // A record with its own version keeps it, so conflicting aliases remain distinguishable.
+            if (!string.IsNullOrEmpty(coreLib.FileVersion) || !string.IsNullOrEmpty(coreLib.ProductVersion))
+            {
+                return AsyncProfilerRuntimeSupport.Select(coreLib.FileVersion, coreLib.ProductVersion, flavor);
+            }
+
+            AsyncProfilerRuntimeSupport selected = null;
+            foreach (TraceModuleFile candidate in m_moduleFiles)
+            {
+                if (string.IsNullOrEmpty(candidate.FileVersion) && string.IsNullOrEmpty(candidate.ProductVersion))
+                {
+                    continue;
+                }
+
+                if (GetHostModuleOwner(candidate.ModuleFileIndex) != owner)
+                {
+                    continue;
+                }
+
+                AsyncProfilerRuntimeSupport candidateSupport =
+                    AsyncProfilerRuntimeSupport.Select(candidate.FileVersion, candidate.ProductVersion, flavor);
+                if (selected != null && !ReferenceEquals(selected, candidateSupport))
+                {
+                    return AsyncProfilerRuntimeSupport.Common;
+                }
+
+                selected = candidateSupport;
+            }
+
+            // Without a version from any linked record, the common rules apply.
+            return selected ?? AsyncProfilerRuntimeSupport.Common;
+        }
+
         private ModuleFileIndex[] BuildHostModuleOwners()
         {
             var owners = new ModuleFileIndex[m_moduleFiles.Count];
@@ -186,6 +221,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 RuntimeSku flavor = RuntimeSku.None;
                 foreach (TraceLoadedModule loaded in process.LoadedModules)
                 {
+                    // Only native image mappings identify the engine; managed records carry names alone.
+                    if (loaded is TraceManagedModule)
+                    {
+                        continue;
+                    }
+
                     flavor |= GetEngineFlavor(loaded.Name);
                 }
 

@@ -519,6 +519,56 @@ namespace TraceEventTests
         }
 
         [Theory]
+        [InlineData("iterator")]
+        [InlineData("kickoff")]
+        [InlineData("foreign-module-kickoff")]
+        public void StateMachineAsync_BodyOnlyMoveNext_RequiresV1Identity(string layout)
+        {
+            Frame work = Frame.App("Scenario.Work");
+            Frame current = Frame.App("Scenario+<CurrentAsync>d__20.MoveNext");
+            Frame logicalCurrent = current.Logical("Scenario.CurrentAsync");
+            Frame infrastructure = Frame.CoreLib(
+                "System.Runtime.CompilerServices.AsyncTaskMethodBuilder+AsyncProfilerAsyncStateMachineBox.InstrumentedMoveNext",
+                "V1.InstrumentedMoveNext");
+            Frame body;
+            Frame caller;
+            if (layout == "iterator")
+            {
+                body = Frame.App("Scenario+<Items>d__3.MoveNext");
+                caller = Frame.App("Scenario.Enumerate");
+            }
+            else
+            {
+                body = Frame.App("Scenario+<HelperAsync>d__7.MoveNext");
+                caller = layout == "kickoff"
+                    ? Frame.App("Scenario.HelperAsync")
+                    : Frame.CoreLib("Scenario.HelperAsync", "ForeignHelperAsync");
+            }
+
+            bool folds = layout == "kickoff";
+            Frame[] tail = { Frame.ThreadPoolDispatch, Frame.WorkerThreadStart };
+            var scenario = new StitchScenario
+            {
+                Kind = AsyncCallstackKind.StateMachineAsync,
+                Sync = new[] { work, body, caller, current, Frame.V1MoveNextAsDispatcher, infrastructure }
+                    .Concat(tail).ToArray(),
+                Async = new[] { logicalCurrent },
+                ExpectedStitched = (folds
+                    ? new[] { work, caller, logicalCurrent }
+                    : new[] { work, body, caller, logicalCurrent }).Concat(tail).ToArray(),
+                ExpectedDiagnostics = new CallStackDiagnosticsExpectation
+                {
+                    SegmentsProcessed = 2,
+                    V1InlineFallbackUsed = 2,
+                    V1InfrastructureFramesCollapsed = 2,
+                    V1SynchronousStartupFramesCollapsed = folds ? 2 : 0,
+                },
+            };
+
+            scenario.AssertProductionStitch();
+        }
+
+        [Theory]
         [InlineData("common", false)]
         [InlineData("common", true)]
         [InlineData("reordered", false)]

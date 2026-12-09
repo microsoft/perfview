@@ -616,6 +616,8 @@ namespace TraceEventTests
         [InlineData((int)AsyncCallstackKind.RuntimeAsync, false, "NativeHost", 1)]
         [InlineData((int)AsyncCallstackKind.RuntimeAsync, true, "NativeHost", 0)]
         [InlineData((int)AsyncCallstackKind.RuntimeAsync, false, "libc", 0)]
+        [InlineData((int)AsyncCallstackKind.StateMachineAsync, false, "ld-musl-x86_64.so.1", 0)]
+        [InlineData((int)AsyncCallstackKind.RuntimeAsync, false, "ld-musl-aarch64.so.1", 0)]
         public void PhysicalRoot_BrokenMarkerMatchesSynchronousPolicy(
             int kindValue, bool onlyManagedCodeStacks, string hostModule, int expectedBroken)
         {

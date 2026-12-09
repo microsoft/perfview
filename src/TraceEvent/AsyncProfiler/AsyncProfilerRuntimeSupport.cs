@@ -187,7 +187,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             string path = module.FilePath;
             string hostPath = hostModule.FilePath;
             int directoryEnd = GetDirectoryEnd(path);
-            if (directoryEnd <= 0 || directoryEnd != GetDirectoryEnd(hostPath))
+            if (directoryEnd < 0 || directoryEnd != GetDirectoryEnd(hostPath))
             {
                 return false;
             }

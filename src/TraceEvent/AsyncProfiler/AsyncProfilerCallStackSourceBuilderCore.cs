@@ -100,6 +100,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             }
 
             ProcessIndex processIndex = thread.Process.ProcessIndex;
+            m_currentProcess = processIndex;
             m_index.GetCallStacks(new AsyncProfilerThreadKey(processIndex, (ulong)thread.ThreadID), timestampQpc, m_segments);
 
             if (!AsyncProfilerCallStackStitcher.HasUsableSegments(m_segments))
@@ -198,7 +199,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 runtimeSupport,
                 m_runtimeResolver,
                 segmentPlacements,
-                methodOf: m_methodOf);
+                methodOf: m_methodOf,
+                isCapturedV1Method: m_isCapturedV1Method);
 
             m_transforms.ApplyInPlace(transformContext);
             m_sampleDiagnostics.AddTo(m_diagnostics);
@@ -225,6 +227,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             m_classify = null;
             m_methodCompletionObserved = null;
             m_methodOf = null;
+            m_isCapturedV1Method = null;
+            m_capturedV1MethodsByProcess = null;
 
             m_canonicalMethodByMethodIndex = null;
             m_canonicalMethodByIdentity = null;
@@ -270,6 +274,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             m_canonicalMethodByMethodIndex = new Dictionary<MethodIndex, MethodIndex>();
             m_canonicalMethodByIdentity = new Dictionary<ManagedMethodIdentity, MethodIndex>();
             m_methodOf = GetMethod;
+            m_isCapturedV1Method = IsCapturedV1Method;
+            m_capturedV1MethodsByProcess = new Dictionary<ProcessIndex, HashSet<MethodIndex>>();
 
             m_diagnostics = new AsyncProfilerCallStackDiagnostics();
             m_sampleDiagnostics = new AsyncProfilerCallStackDiagnostics();
@@ -327,6 +333,38 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             }
 
             return NormalizeMethod(m_eventLog.CodeAddresses.MethodIndex(codeAddressIndex));
+        }
+
+        /// <summary>True when the canonical method appears in any V1 async call stack recorded for the current process.</summary>
+        private bool IsCapturedV1Method(MethodIndex method)
+        {
+            if (!m_capturedV1MethodsByProcess.TryGetValue(m_currentProcess, out HashSet<MethodIndex> methods))
+            {
+                methods = new HashSet<MethodIndex>();
+                var framesIndexes = new HashSet<AsyncProfilerCallStackFramesIndex>();
+                m_index.GetFramesIndexes(m_currentProcess, framesIndexes);
+                foreach (AsyncProfilerCallStackFramesIndex framesIndex in framesIndexes)
+                {
+                    AsyncProfilerCallStackFrames frames = m_index.GetFrames(framesIndex);
+                    if (frames.Kind != AsyncCallstackKind.StateMachineAsync)
+                    {
+                        continue;
+                    }
+
+                    for (int i = 0; i < frames.FrameCount; i++)
+                    {
+                        MethodIndex frameMethod = GetMethod(frames.CodeAddressAt(i));
+                        if (frameMethod != MethodIndex.Invalid)
+                        {
+                            methods.Add(frameMethod);
+                        }
+                    }
+                }
+
+                m_capturedV1MethodsByProcess.Add(m_currentProcess, methods);
+            }
+
+            return methods.Contains(method);
         }
 
         private (FrameClassification Classification, AsyncProfilerRuntimeSupport Support) ClassifySyncFrame(CodeAddressIndex codeAddressIndex)
@@ -864,6 +902,15 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         private Func<CodeAddressIndex, AsyncProfilerCallStackStitchBoundaryInfo> m_classify;
         private Func<ProcessIndex, AsyncCallstackKind, long, bool> m_methodCompletionObserved;
         private Func<CodeAddressIndex, MethodIndex> m_methodOf;
+
+        // Cached delegate over m_capturedV1MethodsByProcess for m_currentProcess, so samples do not allocate.
+        private Func<MethodIndex, bool> m_isCapturedV1Method;
+
+        // Canonical methods in recorded V1 async call stacks, built lazily per process on first use.
+        private Dictionary<ProcessIndex, HashSet<MethodIndex>> m_capturedV1MethodsByProcess;
+
+        // The process of the sample being stitched.
+        private ProcessIndex m_currentProcess;
 
         private Dictionary<MethodIndex, MethodIndex> m_canonicalMethodByMethodIndex;
         private Dictionary<ManagedMethodIdentity, MethodIndex> m_canonicalMethodByIdentity;

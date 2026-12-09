@@ -1454,6 +1454,7 @@ namespace TraceEventTests
             StitchScenario scenario = CreateV1AfterV2CompletionScenario();
             Frame otherCurrent = Frame.App("Scenario+<OtherAsync>d__99.MoveNext")
                 .Logical("Scenario.OtherAsync");
+            scenario.ContextParent = AsyncSegment.StateMachine(scenario.Async[0]);
             scenario.Async[0] = otherCurrent;
             scenario.ExpectedStitched = scenario.ExpectedWithoutNormalization.Take(2)
                 .Concat(new[] { Frame.V1MoveNextAsDispatcher, otherCurrent })

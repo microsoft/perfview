@@ -85,6 +85,13 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return StackSourceCallStackIndex.Invalid;
             }
 
+            if (m_core == null)
+            {
+                return root == StackSourceCallStackIndex.Invalid
+                    ? m_output.GetCallStackThread(physicalStack, null)
+                    : m_output.GetCallStack(physicalStack, root);
+            }
+
             m_busy = true;
             try
             {
@@ -96,7 +103,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     root = m_output.GetCallStackForThread(thread);
                 }
 
-                if (m_core != null && m_core.TryGetCallStack(physicalStack, timestampQpc, thread, root, out var stitched))
+                if (m_core.TryGetCallStack(physicalStack, timestampQpc, thread, root, out var stitched))
                 {
                     return stitched;
                 }

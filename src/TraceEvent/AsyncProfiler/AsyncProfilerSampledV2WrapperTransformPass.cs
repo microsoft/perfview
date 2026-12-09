@@ -8,7 +8,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
     /// <summary>
     /// Removes a sampled V2 continuation wrapper when stitching kept the physical stack
     /// or the next frame is a dispatch target from the same async call stack.
-    /// Other frames are left unchanged.
+    /// A wrapper that is the only captured frame is kept. Other frames are left unchanged.
     /// </summary>
     internal sealed class AsyncProfilerSampledV2WrapperTransformPass
     {
@@ -28,7 +28,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 frames.Count > 1 && frames[1].Origin == AsyncProfilerStitchedFrameOrigin.AsyncDispatchTarget &&
                 frames[0].Context != null && ReferenceEquals(frames[0].Context, frames[1].Context);
 
-            if (isSampledV2Wrapper && (context.StitchingState.UsesV2SynchronousLayout || hasMatchingDispatchTarget))
+            bool keepsAnotherFrame = frames.Count > 1;
+            if (isSampledV2Wrapper && keepsAnotherFrame && (context.StitchingState.UsesV2SynchronousLayout || hasMatchingDispatchTarget))
             {
                 frames.RemoveAt(0);
                 context.Diagnostics.V2LeafWrapperDropped++;

@@ -71,36 +71,6 @@ namespace TraceEventTests
             });
         }
 
-        [Theory]
-        [InlineData(false)]
-        [InlineData(true)]
-        public void ContextSwitch_NormalAndBlockingStacksHaveIndependentTimes(bool compressed)
-        {
-            WithTrace(source =>
-            {
-                source.Switch(StartQpc + 1, 6000, ThreadId);
-                source.PlainStack(StartQpc + 2, StartQpc + 1, 6000, UserIp + 8);
-                source.Switch(TargetQpc, ThreadId, 6000);
-                source.KernelStack(TargetQpc, compressed);
-                source.Sample(StartQpc + 30, UserIp);
-                source.UserStack(StartQpc + 30, compressed);
-            }, log =>
-            {
-                var switches = log.Events.Where(e => e is CSwitchTraceData).Select(e => (CSwitchTraceData)e.Clone()).ToArray();
-                Assert.Equal(2, switches.Length);
-                Assert.True(switches[0].TryGetCallStackIndex(out var normal, out long normalQpc));
-                Assert.True(switches[0].TryGetBlockingStackIndex(out var blocking, out long blockingQpc));
-                Assert.Equal(switches[0].CallStackIndex(), normal);
-                Assert.Equal(switches[0].BlockingStack(), blocking);
-                Assert.NotEqual(normal, blocking);
-                Assert.Equal(StartQpc + 1, normalQpc);
-                Assert.Equal(StartQpc + 30, blockingQpc);
-                Assert.False(switches[1].TryGetBlockingStackIndex(out blocking, out blockingQpc));
-                Assert.Equal(CallStackIndex.Invalid, blocking);
-                Assert.Equal(TargetQpc, blockingQpc);
-            });
-        }
-
         private static void WithTrace(Action<StackEventSource> emit, Action<TraceLog> verify) =>
             SyntheticEtwSource.ConvertAndVerify(() => new StackEventSource(emit), verify);
 
@@ -124,16 +94,6 @@ namespace TraceEventTests
                     w.Write(ip);
                     w.Write(ThreadId);
                     w.Write(1);
-                }));
-            }
-
-            public void Switch(long qpc, int newThread, int oldThread)
-            {
-                Emit(KernelTraceEventParser.ThreadTaskGuid, 36, qpc, newThread, Payload(w =>
-                {
-                    w.Write(newThread);
-                    w.Write(oldThread);
-                    w.Write(new byte[16]);
                 }));
             }
 

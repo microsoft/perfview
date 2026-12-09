@@ -183,6 +183,8 @@ namespace TraceEventTests
         [InlineData("/runtime/libclrjit.so", "/runtime/System.Private.CoreLib.dll", true)]
         [InlineData("/runtime/libcoreclr.dylib", "/runtime/System.Private.CoreLib.dll", true)]
         [InlineData("/runtime/libclrjit.dylib", "/runtime/System.Private.CoreLib.dll", true)]
+        [InlineData("/libcoreclr.so", "/System.Private.CoreLib.dll", true)]
+        [InlineData("/libcoreclr.so", "/runtime/System.Private.CoreLib.dll", false)]
         [InlineData(@"C:\other\coreclr.dll", @"C:\runtime\System.Private.CoreLib.dll", false)]
         [InlineData(@"C:\runtime\coreclr.extra.dll", @"C:\runtime\System.Private.CoreLib.dll", false)]
         [InlineData("clrjit.dll", "System.Private.CoreLib.dll", false)]

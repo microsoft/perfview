@@ -85,6 +85,13 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     continue;
                 }
 
+                // Without builder frames or a matching kickoff, the layout also matches iterator and other generated
+                // MoveNext bodies. Require the method to appear in a recorded V1 async call stack.
+                if (builderCount == 0 && !context.IsCapturedV1Method(context.GetMethod(frame.CodeAddress)))
+                {
+                    continue;
+                }
+
                 frames[i] = frame.WithPresentation(AsyncProfilerStitchedFramePresentation.LogicalStateMachineMethod);
                 context.Diagnostics.V1SynchronousMoveNextFramesNormalized++;
 
@@ -1324,6 +1331,10 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// <summary>
         /// Matches a physical V1 kickoff frame to its state-machine MoveNext frame.
         /// </summary>
+        /// <remarks>
+        /// Overloads are not distinguished: names are compared without parameters because the generated state
+        /// machine does not record its kickoff signature.
+        /// </remarks>
         private static bool IsMatchingV1Kickoff(TraceLog traceLog,
             AsyncProfilerStitchedFrame stateMachineMoveNext, AsyncProfilerStitchedFrame kickoff)
         {
@@ -1336,13 +1347,14 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return false;
             }
 
-            TraceCodeAddress moveNextCodeAddress = traceLog.CodeAddresses[stateMachineMoveNext.CodeAddress];
-            TraceCodeAddress kickoffCodeAddress = traceLog.CodeAddresses[kickoff.CodeAddress];
-            bool hasMatchingModuleName = string.Equals(moveNextCodeAddress.ModuleName, kickoffCodeAddress.ModuleName, StringComparison.OrdinalIgnoreCase);
-            if (!hasMatchingModuleName)
+            ModuleFileIndex moveNextModule = GetCanonicalModule(traceLog, stateMachineMoveNext.CodeAddress);
+            if (moveNextModule == ModuleFileIndex.Invalid || moveNextModule != GetCanonicalModule(traceLog, kickoff.CodeAddress))
             {
                 return false;
             }
+
+            TraceCodeAddress moveNextCodeAddress = traceLog.CodeAddresses[stateMachineMoveNext.CodeAddress];
+            TraceCodeAddress kickoffCodeAddress = traceLog.CodeAddresses[kickoff.CodeAddress];
 
             // Match the logical method name rather than the generated MoveNext name.
             string normalizedMethodName = AsyncProfilerMethodNames.NormalizeMethodName(moveNextCodeAddress.FullMethodName);
@@ -1365,6 +1377,18 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             bool hasMatchingMethodName = string.Equals(logicalMethod.Replace('+', '.'), kickoffMethod, StringComparison.Ordinal);
             return hasMatchingMethodName;
+        }
+
+        /// <summary>Gets the IL module record, so native and IL images of the same assembly compare equal.</summary>
+        private static ModuleFileIndex GetCanonicalModule(TraceLog traceLog, CodeAddressIndex codeAddress)
+        {
+            TraceModuleFile moduleFile = traceLog.CodeAddresses.ModuleFile(codeAddress);
+            if (moduleFile == null)
+            {
+                return ModuleFileIndex.Invalid;
+            }
+
+            return (moduleFile.ManagedModule ?? moduleFile).ModuleFileIndex;
         }
 
         #endregion

@@ -1062,13 +1062,15 @@ namespace Microsoft.Diagnostics.Tracing.Stacks
                     var bangIdx = frameName.IndexOf('!');
                     if (0 < bangIdx)
                     {
-                        // Allow ntdll (Windows) and libc (Linux: libc.so.6, libc-2.31.so, etc.) as valid thread roots.
+                        // Allow ntdll (Windows), libc (Linux: libc.so.6, libc-2.31.so, etc.) and musl's combined
+                        // libc/loader (ld-musl-x86_64.so.1, etc.) as valid thread roots, matching ReasonableTopFrame.
                         bool isNtdll = 5 <= bangIdx && string.Compare(frameName, bangIdx - 5, "ntdll", 0, 5, StringComparison.OrdinalIgnoreCase) == 0;
                         // Match libc, libc.so, libc.so.6, libc-2.31.so, but not libcrypto etc.
                         bool isLibc = 4 <= bangIdx &&
                             string.Compare(frameName, 0, "libc", 0, 4, StringComparison.OrdinalIgnoreCase) == 0 &&
                             (bangIdx == 4 || frameName[4] == '.' || frameName[4] == '-');
-                        if (!isNtdll && !isLibc)
+                        bool isMusl = 8 < bangIdx && string.Compare(frameName, 0, "ld-musl-", 0, 8, StringComparison.OrdinalIgnoreCase) == 0;
+                        if (!isNtdll && !isLibc && !isMusl)
                         {
                             var brokenFrame = m_Interner.FrameIntern("BROKEN", m_emptyModuleIdx);
                             callerIdx = m_Interner.CallStackIntern(brokenFrame, callerIdx);

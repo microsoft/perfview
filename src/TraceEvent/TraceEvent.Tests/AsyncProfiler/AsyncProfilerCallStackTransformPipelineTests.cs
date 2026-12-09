@@ -72,7 +72,10 @@ namespace TraceEventTests
             };
             var pipeline = new AsyncProfilerCallStackTransformPipeline();
 
-            pipeline.ApplyInPlace(Context(frames, diagnostics));
+            pipeline.ApplyInPlace(Context(
+                frames, diagnostics,
+                methodOf: codeAddress => (MethodIndex)(int)codeAddress,
+                isCapturedV1Method: method => method == (MethodIndex)16));
 
             Assert.Equal(new[] { CA(15), CA(16), CA(17) }, frames.Select(frame => frame.CodeAddress));
             Assert.Equal(
@@ -80,6 +83,28 @@ namespace TraceEventTests
                 frames[1].Presentation);
             Assert.Equal(1, diagnostics.V1SynchronousMoveNextFramesNormalized);
             Assert.Equal(0, diagnostics.V1SynchronousStartupFramesCollapsed);
+        }
+
+        [Fact]
+        public void ConservativeTransforms_StandaloneMoveNextWithoutV1Identity_StaysPhysical()
+        {
+            var diagnostics = new AsyncProfilerCallStackDiagnostics();
+            var frames = new List<AsyncProfilerStitchedFrame>
+            {
+                Sync(15),
+                Sync(16, AsyncProfilerStitchSyncFrameKind.V1StateMachineBody),
+                Sync(17),
+            };
+            var pipeline = new AsyncProfilerCallStackTransformPipeline();
+
+            pipeline.ApplyInPlace(Context(
+                frames, diagnostics,
+                methodOf: codeAddress => (MethodIndex)(int)codeAddress,
+                isCapturedV1Method: method => false));
+
+            Assert.Equal(new[] { CA(15), CA(16), CA(17) }, frames.Select(frame => frame.CodeAddress));
+            Assert.Equal(AsyncProfilerStitchedFramePresentation.Native, frames[1].Presentation);
+            Assert.Equal(0, diagnostics.V1SynchronousMoveNextFramesNormalized);
         }
 
         [Theory]
@@ -726,6 +751,19 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public void SampledV2Wrapper_SoleCapturedFrame_IsKept()
+        {
+            var diagnostics = new AsyncProfilerCallStackDiagnostics();
+            var frames = new List<AsyncProfilerStitchedFrame> { Sync(20) };
+
+            new AsyncProfilerSampledV2WrapperTransformPass().Apply(
+                Context(frames, diagnostics, wrapperCodeAddress: CA(20), usesV2SynchronousLayout: true));
+
+            Assert.Equal(new[] { CA(20) }, frames.Select(frame => frame.CodeAddress));
+            Assert.Equal(0, diagnostics.V2LeafWrapperDropped);
+        }
+
+        [Fact]
         public void AddCustomTransform_RejectsNullTransform()
         {
             var pipeline = new AsyncProfilerCallStackTransformPipeline();
@@ -803,7 +841,9 @@ namespace TraceEventTests
             CodeAddressIndex wrapperCodeAddress = CodeAddressIndex.Invalid,
             CodeAddressIndex infrastructureCodeAddress = CodeAddressIndex.Invalid,
             Func<CodeAddressIndex, AsyncProfilerCallStackStitchBoundaryInfo> classifyBoundary = null,
-            long timestampQpc = 1, bool usesV2SynchronousLayout = false) =>
+            long timestampQpc = 1, bool usesV2SynchronousLayout = false,
+            Func<CodeAddressIndex, MethodIndex> methodOf = null,
+            Func<MethodIndex, bool> isCapturedV1Method = null) =>
             new AsyncProfilerCallStackTransformState(
                 traceLog: null, segments: new List<AsyncProfilerCallStack>(), timestampQpc,
                 classifyBoundary: classifyBoundary ?? (codeAddress =>
@@ -821,7 +861,7 @@ namespace TraceEventTests
                     return AsyncProfilerCallStackStitchBoundaryInfo.None;
                 }),
                 new AsyncProfilerCallStackStitchingState { UsesV2SynchronousLayout = usesV2SynchronousLayout },
-                diagnostics, frames);
+                diagnostics, frames, methodOf: methodOf, isCapturedV1Method: isCapturedV1Method);
 
         private static CodeAddressIndex CA(int value) => (CodeAddressIndex)value;
 

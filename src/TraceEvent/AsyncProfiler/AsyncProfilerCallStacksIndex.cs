@@ -423,6 +423,18 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             }
         }
 
+        /// <summary>Adds the distinct frame lists recorded by any thread of <paramref name="processIndex"/>.</summary>
+        internal void GetFramesIndexes(ProcessIndex processIndex, HashSet<AsyncProfilerCallStackFramesIndex> result)
+        {
+            foreach (KeyValuePair<AsyncProfilerThreadKey, ThreadCallStacks> thread in _threads)
+            {
+                if (thread.Key.ProcessIndex == processIndex)
+                {
+                    thread.Value.GetFramesIndexes(result);
+                }
+            }
+        }
+
         /// <summary>
         /// True if this call stack is active at <paramref name="timestampQpc"/> and has the thread's
         /// latest start time by then, with no ties.
@@ -1129,6 +1141,14 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 }
 
                 return callStack;
+            }
+
+            public void GetFramesIndexes(HashSet<AsyncProfilerCallStackFramesIndex> result)
+            {
+                for (int i = 0; i < _recorded.Count; i++)
+                {
+                    result.Add(_recorded[i].FramesIndex);
+                }
             }
 
             public CallStacksIntervalIndex QueryIndex()

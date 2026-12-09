@@ -609,6 +609,66 @@ namespace TraceEventTests
             scenario.AssertProductionStitch();
         }
 
+        [Fact]
+        public void RuntimeResolver_ManagedModuleRecordsDoNotIdentifyTheEngine()
+        {
+            var scenario = new StitchScenario
+            {
+                Sync = new[] { Frame.App("Scenario.Current"), Frame.V2Wrapper(0), Frame.ThreadPoolDispatch },
+                Async = new[] { Frame.App("Scenario.Current"), Frame.App("Scenario.Parent") },
+                ExpectedStitched = new[] { Frame.App("Scenario.Current"), Frame.App("Scenario.Parent"), Frame.ThreadPoolDispatch },
+                ExpectedDiagnostics = new CallStackDiagnosticsExpectation { SegmentsProcessed = 2 },
+                ConfigureTraceLog = log =>
+                {
+                    TraceModuleFile host = ConfigureCapturedRuntime(log, "11.0.0");
+                    TraceProcess process = log.Processes.First(p => p.ProcessID == 1234);
+                    TraceManagedModule managed = process.LoadedModules.GetOrCreateManagedModule(0x7777, 100_001);
+                    managed.ModuleFile.fileName = @"C:\runtime\libmonosgen-2.0.so";
+                    Assert.Same(AsyncProfilerRuntimeSupport.CoreClr11,
+                        new AsyncProfilerRuntimeResolver(log.ModuleFiles).ResolveModuleSupport(host.ModuleFileIndex));
+                },
+            };
+            scenario.AssertProductionStitch();
+        }
+
+        [Theory]
+        [InlineData(null, true)]
+        [InlineData("10.0.0", false)]
+        public void RuntimeResolver_VersionlessHostBorrowsLinkedNativeVersionUnlessLinksConflict(
+            string conflictingVersion, bool supported)
+        {
+            var scenario = new StitchScenario
+            {
+                Sync = new[] { Frame.App("Scenario.Current"), Frame.V2Wrapper(0), Frame.ThreadPoolDispatch },
+                Async = new[] { Frame.App("Scenario.Current"), Frame.App("Scenario.Parent") },
+                ExpectedStitched = new[] { Frame.App("Scenario.Current"), Frame.App("Scenario.Parent"), Frame.ThreadPoolDispatch },
+                ExpectedDiagnostics = new CallStackDiagnosticsExpectation { SegmentsProcessed = 2 },
+                ConfigureTraceLog = log =>
+                {
+                    TraceModuleFile host = ConfigureCapturedRuntime(log, null);
+                    TraceModuleFile native = log.ModuleFiles.GetOrCreateModuleFile(
+                        @"C:\runtime\System.Private.CoreLib.ni.dll", 0x220000);
+                    native.managedModule = host;
+                    native.productVersion = "11.0.0";
+                    if (conflictingVersion != null)
+                    {
+                        TraceModuleFile other = log.ModuleFiles.GetOrCreateModuleFile(
+                            @"C:\runtime\System.Private.CoreLib.r2r.dll", 0x230000);
+                        other.managedModule = host;
+                        other.productVersion = conflictingVersion;
+                    }
+
+                    AsyncProfilerRuntimeSupport expected = supported
+                        ? AsyncProfilerRuntimeSupport.CoreClr11
+                        : AsyncProfilerRuntimeSupport.Common;
+                    var runtimeResolver = new AsyncProfilerRuntimeResolver(log.ModuleFiles);
+                    Assert.Same(expected, runtimeResolver.ResolveModuleSupport(host.ModuleFileIndex));
+                    Assert.Same(expected, runtimeResolver.ResolveModuleSupport(native.ModuleFileIndex));
+                },
+            };
+            scenario.AssertProductionStitch();
+        }
+
         [Theory]
         [InlineData((int)AsyncCallstackKind.StateMachineAsync, true, false)]
         [InlineData((int)AsyncCallstackKind.StateMachineAsync, false, false)]

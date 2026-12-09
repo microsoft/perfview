@@ -11,11 +11,9 @@ using Microsoft.Diagnostics.Tracing.EventPipe;
 using Microsoft.Diagnostics.Tracing.Computers;
 using Microsoft.Diagnostics.Tracing.Parsers;
 using Microsoft.Diagnostics.Tracing.Parsers.AspNet;
-using Microsoft.Diagnostics.Tracing.Parsers.AsyncProfiler;
 using Microsoft.Diagnostics.Tracing.Parsers.Clr;
 using Microsoft.Diagnostics.Tracing.Parsers.ClrPrivate;
 using Microsoft.Diagnostics.Tracing.Parsers.FrameworkEventSource;
-using Microsoft.Diagnostics.Tracing.Parsers.GCDynamic;
 using Microsoft.Diagnostics.Tracing.Parsers.JScript;
 using Microsoft.Diagnostics.Tracing.Parsers.Kernel;
 using Microsoft.Diagnostics.Tracing.Parsers.Symbol;
@@ -30,7 +28,6 @@ using System.Diagnostics;
 using System.Diagnostics.Tracing;
 using System.IO;
 using System.Linq;
-using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -382,7 +379,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             eventsToStackUserModeTimes.Clear();
             eventsToCodeAddresses.Clear();
             cswitchBlockingEventsToStacks.Clear();
-            blockingEventsToStackUserModeTimes.Clear();
         }
 
         /// <summary>
@@ -1007,10 +1003,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             {
                 RemoveAllButLastEntries(ref eventsToStackUserModeTimes, realTimeQueue.Count);
             }
-            if (blockingEventsToStackUserModeTimes.Count > MaxEventCountBeforeReset)
-            {
-                RemoveAllButLastEntries(ref blockingEventsToStackUserModeTimes, realTimeQueue.Count);
-            }
         }
 
         /// <summary>
@@ -1117,13 +1109,12 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             return CallStackIndex.Invalid;
         }
 
-        internal long GetStackUserModeTimeStampQPC(EventIndex eventIndex, long eventTimeStampQPC, bool blockingStack = false)
+        internal long GetStackUserModeTimeStampQPC(EventIndex eventIndex, long eventTimeStampQPC)
         {
             lazyStackUserModeTimes.FinishRead(preserveStreamPosition: true);
-            var userModeTimes = blockingStack ? blockingEventsToStackUserModeTimes : eventsToStackUserModeTimes;
-            if (userModeTimes.BinarySearch(eventIndex, out int index, stackUserModeTimeComparer))
+            if (eventsToStackUserModeTimes.BinarySearch(eventIndex, out int index, stackUserModeTimeComparer))
             {
-                return userModeTimes[index].UserModeTimeStampQPC;
+                return eventsToStackUserModeTimes[index].UserModeTimeStampQPC;
             }
             return eventTimeStampQPC;
         }
@@ -2701,7 +2692,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 return (int)x.EventIndex - (int)y.EventIndex;
             });
             eventsToStackUserModeTimes.Sort((x, y) => TraceEvent.Compare(x.EventIndex, y.EventIndex));
-            blockingEventsToStackUserModeTimes.Sort((x, y) => TraceEvent.Compare(x.EventIndex, y.EventIndex));
 
 #if DEBUG
             // Confirm that the CPU stats make sense.
@@ -3267,10 +3257,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                             if (BlockingEventIndex != Tracing.EventIndex.Invalid)
                             {
                                 eventLog.cswitchBlockingEventsToStacks.Add(new EventsToStackIndex(BlockingEventIndex, UserModeStackIndex));
-                                if (UserModeTimeStampQPC != UseEventTimeStampQPC)
-                                {
-                                    eventLog.AddStackUserModeTimeStampQPC(BlockingEventIndex, UserModeTimeStampQPC, blockingStack: true);
-                                }
                             }
 
                             // Trace.WriteLine("Writing Stack " + UserModeStackIndex + " for Event " + EventIndex);
@@ -4195,7 +4181,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             lazyStackUserModeTimes.Write(serializer, delegate
             {
                 WriteStackUserModeTimes(serializer, eventsToStackUserModeTimes);
-                WriteStackUserModeTimes(serializer, blockingEventsToStackUserModeTimes);
             });
         }
         void IFastSerializable.FromStream(Deserializer deserializer)
@@ -4382,7 +4367,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             lazyStackUserModeTimes.Read(deserializer, delegate
             {
                 eventsToStackUserModeTimes = ReadStackUserModeTimes(deserializer);
-                blockingEventsToStackUserModeTimes = ReadStackUserModeTimes(deserializer);
             });
             // Lookups are unsynchronized and share the deserializer with the lazily loaded async index.
             lazyStackUserModeTimes.FinishRead(preserveStreamPosition: true);
@@ -4475,7 +4459,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         private TraceModuleFiles moduleFiles;
         private GrowableArray<EventsToStackIndex> eventsToStacks;
         private GrowableArray<EventsToStackUserModeTime> eventsToStackUserModeTimes;
-        private GrowableArray<EventsToStackUserModeTime> blockingEventsToStackUserModeTimes;
         private const long UseEventTimeStampQPC = long.MinValue;
         /// <summary>
         /// The context switch event gives the stack of the thread GETTING the CPU, but it is also very useful
@@ -4801,19 +4784,18 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             }
         }
 
-        internal void AddStackUserModeTimeStampQPC(EventIndex eventIndex, long userModeTimeStampQPC, bool blockingStack = false)
+        internal void AddStackUserModeTimeStampQPC(EventIndex eventIndex, long userModeTimeStampQPC)
         {
             lazyStackUserModeTimes.FinishRead(preserveStreamPosition: true);
-            ref var userModeTimes = ref (blockingStack ? ref blockingEventsToStackUserModeTimes : ref eventsToStackUserModeTimes);
-            int index = userModeTimes.Count;
+            int index = eventsToStackUserModeTimes.Count;
             if (IsRealTime)
             {
-                while (index > 0 && userModeTimes[index - 1].EventIndex > eventIndex)
+                while (index > 0 && eventsToStackUserModeTimes[index - 1].EventIndex > eventIndex)
                 {
                     index--;
                 }
             }
-            userModeTimes.Insert(index, new EventsToStackUserModeTime { EventIndex = eventIndex, UserModeTimeStampQPC = userModeTimeStampQPC });
+            eventsToStackUserModeTimes.Insert(index, new EventsToStackUserModeTime { EventIndex = eventIndex, UserModeTimeStampQPC = userModeTimeStampQPC });
         }
 
         private static void WriteStackUserModeTimes(Serializer serializer, GrowableArray<EventsToStackUserModeTime> userModeTimes)
@@ -11978,27 +11960,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             }
 
             return log.GetCallStackIndexForCSwitchBlockingEventIndex(anEvent.EventIndex);
-        }
-        /// <summary>
-        /// Gets the blocking thread's stack and the exact trace QPC timestamp for interpreting its user-mode frames.
-        /// The output timestamp is the context switch's own QPC unless this blocking stack borrowed user frames
-        /// from another event. This timestamp is independent of the normal incoming-thread stack and its user-mode QPC.
-        /// </summary>
-        /// <returns>True if the event has a blocking stack; otherwise false, with Invalid as the stack index and
-        /// the event's original QPC as the output timestamp.</returns>
-        public static bool TryGetBlockingStackIndex(this CSwitchTraceData anEvent, out CallStackIndex callStackIndex, out long userModeTimeStampQPC)
-        {
-            userModeTimeStampQPC = anEvent.TimeStampQPC;
-            TraceLog log = anEvent.Source as TraceLog;
-            callStackIndex = log == null
-                ? Microsoft.Diagnostics.Tracing.Etlx.CallStackIndex.Invalid
-                : log.GetCallStackIndexForCSwitchBlockingEventIndex(anEvent.EventIndex);
-            if (callStackIndex == Microsoft.Diagnostics.Tracing.Etlx.CallStackIndex.Invalid)
-            {
-                return false;
-            }
-            userModeTimeStampQPC = log.GetStackUserModeTimeStampQPC(anEvent.EventIndex, userModeTimeStampQPC, blockingStack: true);
-            return true;
         }
         /// <summary>
         /// Finds the TraceCallStacks associated with a TraceEvent.

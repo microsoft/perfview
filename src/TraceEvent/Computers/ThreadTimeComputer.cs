@@ -177,7 +177,7 @@ namespace Microsoft.Diagnostics.Tracing
 
                 // We don't do AWAIT_TIME if we don't have blocked time (that is we are CPU ONLY) because it is confusing
                 // since we have SOME blocked time but not all of it.   
-                if (!NoAwaitTime)
+                if (UseTasks && !NoAwaitTime)
                 {
                     m_activityComputer.AwaitUnblocks += delegate (TraceActivity activity, TraceEvent data)
                     {
