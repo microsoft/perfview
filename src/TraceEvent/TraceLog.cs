@@ -2263,7 +2263,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     return CodeAddressIndex.Invalid;
                 }
 
-                return codeAddresses.GetOrCreateCodeAddressIndex(process, instructionPointer);
+                return codeAddresses.GetOrCreateCodeAddressIndex(process, instructionPointer, updateStats: false);
             };
         }
 
@@ -4829,7 +4829,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         private static GrowableArray<EventsToStackUserModeTime> ReadStackUserModeTimes(Deserializer deserializer)
         {
             int count = deserializer.ReadInt();
-            var userModeTimes = new GrowableArray<EventsToStackUserModeTime>(count);
+            if (count < 0)
+            {
+                throw new SerializationException("Invalid user-mode stack timestamp count " + count + ".");
+            }
+
+            // A corrupt count must not drive a huge allocation before any element is read.
+            var userModeTimes = new GrowableArray<EventsToStackUserModeTime>(Math.Min(count, 1024));
             for (int i = 0; i < count; i++)
             {
                 userModeTimes.Add(new EventsToStackUserModeTime
@@ -9175,9 +9181,10 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// Gets the symbolic information entry for 'address' which can be any address.  If it falls in the
         /// range of a symbol, then that symbolic information is returned.  Regardless of whether symbolic
         /// information is found, however, an entry is created for it, so every unique address has an entry
-        /// in this table.
+        /// in this table.  'updateStats' is false for references that are not physical stack frames, so they do not
+        /// inflate the per-module sample counts used to decide which symbols to look up.
         /// </summary>
-        internal CodeAddressIndex GetOrCreateCodeAddressIndex(TraceProcess process, Address address)
+        internal CodeAddressIndex GetOrCreateCodeAddressIndex(TraceProcess process, Address address, bool updateStats = true)
         {
             // See if it is a kernel address, if so use process 0 instead of the current process
             process = ProcessForAddress(process, address);
@@ -9200,7 +9207,11 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 Debug.Assert(process.ProcessID == 0 || process.unresolvedCodeAddresses.Count == process.codeAddressesInProcess.Count);
             }
 
-            codeAddresses.UnderlyingArray[(int)ret].UpdateStats();
+            if (updateStats)
+            {
+                codeAddresses.UnderlyingArray[(int)ret].UpdateStats();
+            }
+
             return ret;
         }
 

@@ -160,7 +160,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers.AsyncProfiler
 
     /// <summary>
     /// Payload-length prefix widths and schema versions for one process instance.
-    /// Starts with the built-in version-1 layouts; metadata replaces the entries it lists.
+    /// Uses the built-in version-1 layouts until the first non-empty metadata manifest, which replaces them;
+    /// later metadata replaces only the entries it lists.
     /// </summary>
     /// <remarks>
     /// Retain the manifest across buffers from the same process instance; do not share it between processes.
@@ -174,58 +175,104 @@ namespace Microsoft.Diagnostics.Tracing.Parsers.AsyncProfiler
         /// <summary>Creates a manifest seeded with the known version-1 event layouts.</summary>
         public Manifest()
         {
-            // Unknown IDs keep no prefix and version 0 until metadata supplies their entries.
+            // The built-in table is a fallback for buffers before (or without) metadata, e.g. a circular-buffer
+            // capture that lost it.
             for (int id = 1; id <= AsyncEventInfo.MaxKnownEventId; id++)
             {
-                _fieldSize[id] = AsyncEventInfo.GetPayloadLengthFieldSize((AsyncEventID)id);
-                _version[id] = AsyncEventInfo.SupportedVersion;
+                _entries[id] = new Entry(
+                    AsyncEventInfo.GetPayloadLengthFieldSize((AsyncEventID)id), AsyncEventInfo.SupportedVersion, isSupported: true);
             }
         }
 
+        /// <summary>The framing and version state for one event ID.</summary>
+        public readonly struct Entry
+        {
+            public Entry(PayloadLengthFieldSize payloadLengthFieldSize, byte version, bool isSupported)
+            {
+                PayloadLengthFieldSize = payloadLengthFieldSize;
+                Version = version;
+                HasEntry = true;
+                IsSupported = isSupported;
+            }
+
+            /// <summary>The payload-length prefix width used to frame the event.</summary>
+            public readonly PayloadLengthFieldSize PayloadLengthFieldSize;
+
+            /// <summary>The advertised schema version, or 0 when the event has no entry.</summary>
+            public readonly byte Version;
+
+            /// <summary>True if the event can be framed; false for the default (empty) entry.</summary>
+            public readonly bool HasEntry;
+
+            /// <summary>False if the event is known but its advertised version is newer than the decoder supports.</summary>
+            public readonly bool IsSupported;
+        }
+
+        /// <summary>Returns the framing and version state of <paramref name="eventId"/> in one lookup.</summary>
+        public Entry GetEntry(AsyncEventID eventId) => _entries[(byte)eventId];
+
+        /// <summary>
+        /// True if the manifest has an entry for <paramref name="eventId"/>: a built-in event before the first
+        /// metadata manifest, an event listed by metadata after it, or the metadata event itself. Without an entry
+        /// the payload length is unknown, so decoding of the buffer stops.
+        /// </summary>
+        public bool HasEntry(AsyncEventID eventId) => _entries[(byte)eventId].HasEntry;
+
         /// <summary>The payload-length prefix width to use when framing <paramref name="eventId"/>.</summary>
-        public PayloadLengthFieldSize GetPayloadLengthFieldSize(AsyncEventID eventId) => _fieldSize[(byte)eventId];
+        public PayloadLengthFieldSize GetPayloadLengthFieldSize(AsyncEventID eventId) => _entries[(byte)eventId].PayloadLengthFieldSize;
 
         /// <summary>
         /// The most recently advertised schema version of <paramref name="eventId"/>, or the built-in version 1
         /// for a known event before metadata is seen. Unknown events default to 0.
         /// </summary>
-        public byte GetVersion(AsyncEventID eventId) => _version[(byte)eventId];
+        public byte GetVersion(AsyncEventID eventId) => _entries[(byte)eventId].Version;
 
         /// <summary>
         /// False if <paramref name="eventId"/> is a known event whose advertised version is newer than
         /// <see cref="AsyncEventInfo.SupportedVersion"/>. Unknown events are always reported as unknown.
         /// </summary>
-        public bool IsSupported(AsyncEventID eventId) => !_unsupported[(byte)eventId];
+        public bool IsSupported(AsyncEventID eventId) => !_entries[(byte)eventId].HasEntry || _entries[(byte)eventId].IsSupported;
 
         /// <summary>Applies the manifest carried by an <c>AsyncProfilerMetadata</c> sub-event.</summary>
         public void Apply(in AsyncMetadataEvent metadata) => Apply(metadata.Manifest);
 
         /// <summary>
-        /// Applies a set of manifest entries, overriding the framing width and version for each listed id.
-        /// Unlisted ids retain their previous entries; null or empty input leaves the manifest unchanged.
+        /// Applies a set of manifest entries. The first non-empty set replaces the built-in table, so unlisted IDs
+        /// lose their entries, except the metadata event, whose built-in framing bootstraps decoding. Later sets
+        /// override the framing width and version for each listed ID and keep the rest. Null or empty input leaves
+        /// the manifest unchanged.
         /// </summary>
         public void Apply(AsyncManifestEntry[] entries)
         {
-            if (entries == null)
+            if (entries == null || entries.Length == 0)
             {
                 return;
             }
 
+            if (!_metadataApplied)
+            {
+                _metadataApplied = true;
+                for (int id = 0; id < _entries.Length; id++)
+                {
+                    if (id != (byte)AsyncEventID.AsyncProfilerMetadata)
+                    {
+                        _entries[id] = default;
+                    }
+                }
+            }
+
             foreach (AsyncManifestEntry entry in entries)
             {
-                byte id = (byte)entry.EventId;
-                _fieldSize[id] = entry.PayloadLengthFieldSize;
-                _version[id] = entry.Version;
-                _unsupported[id] = !AsyncEventInfo.IsSupportedVersion(entry.EventId, entry.Version);
+                _entries[(byte)entry.EventId] = new Entry(
+                    entry.PayloadLengthFieldSize, entry.Version, AsyncEventInfo.IsSupportedVersion(entry.EventId, entry.Version));
             }
         }
 
         #region private
 
         // Indexed by the raw byte event ID, including IDs not yet known to the decoder.
-        private readonly PayloadLengthFieldSize[] _fieldSize = new PayloadLengthFieldSize[256];
-        private readonly byte[] _version = new byte[256];
-        private readonly bool[] _unsupported = new bool[256];
+        private readonly Entry[] _entries = new Entry[256];
+        private bool _metadataApplied;
 
         #endregion
     }

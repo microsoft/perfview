@@ -259,10 +259,8 @@ namespace TraceEventTests
         [Fact]
         public void UnsupportedKnownEventVersion_InvalidatesOnlyThreadWhereRecordAppears()
         {
-            var entries = new[]
-            {
-                new AsyncManifestEntry(AsyncEventID.UnwindStateMachineAsyncException, 2, PayloadLengthFieldSize.Byte),
-            };
+            var entries = AsyncProfilerTestData.FullManifest(
+                new AsyncManifestEntry(AsyncEventID.UnwindStateMachineAsyncException, 2, PayloadLengthFieldSize.Byte));
             var computer = new AsyncProfilerIndexBuilder();
             Process(computer, ProcessA, new AsyncProfilerBufferBuilder(ThreadA)
                 .Metadata(Start, qpcFrequency: 10_000_000, qpcSync: 1, utcSync: 1, eventBufferSize: 0, wrapperCount: 32, entries)
@@ -409,6 +407,69 @@ namespace TraceEventTests
             Assert.Equal(0x100UL, cs.Frames.InstructionPointerAt(0));
             Assert.Equal(0x200UL, cs.Frames.InstructionPointerAt(1));
             Assert.Equal(AsyncCallstackKind.StateMachineAsync, cs.Frames.Kind);
+        }
+
+        [Fact]
+        public void OtherKindEvents_DoNotMutateTopCallStack()
+        {
+            var computer = Compute(new AsyncProfilerBufferBuilder(ThreadA)
+                .Armed(Start)
+                .ResumeRuntimeStack(Start + 10, dispatcher: 1, new ulong[] { 0x100, 0x200 })
+                .CompleteMethod(Start + 12)
+                .UnwindException(Start + 13, 1)
+                .Suspend(Start + 14)
+                .Complete(Start + 15)
+                .SuspendRuntime(Start + 20));
+
+            AsyncProfilerCallStack cs = Assert.Single(computer.GetCallStacks(Key(ThreadA), Start + 17));
+            Assert.Equal(AsyncCallstackKind.RuntimeAsync, cs.Frames.Kind);
+            Assert.Equal(Start + 10, cs.StartQpc);
+            Assert.Equal(Start + 20, cs.EndQpc);
+            Assert.Equal(0, cs.GetMethodCompletedFrameCount(Start + 19));
+            Assert.Equal(0, cs.GetExceptionCompletedFrameCount(Start + 19));
+        }
+
+        [Fact]
+        public void HugeUnwindCounts_SaturateCompletedFrameCount()
+        {
+            var computer = Compute(new AsyncProfilerBufferBuilder(ThreadA)
+                .Armed(Start)
+                .ResumeStack(Start + 10, dispatcher: 1, new ulong[] { 0x100 })
+                .UnwindException(Start + 11, int.MaxValue)
+                .UnwindException(Start + 12, int.MaxValue)
+                .CompleteMethod(Start + 13)
+                .Suspend(Start + 20));
+
+            AsyncProfilerCallStack cs = Assert.Single(computer.GetCallStacks(Key(ThreadA), Start + 15));
+            Assert.Equal(int.MaxValue, cs.GetExceptionCompletedFrameCount(Start + 15));
+            Assert.Equal(int.MaxValue, cs.GetCompletedFrameCount(Start + 15));
+        }
+
+        [Fact]
+        public void ResetFromNewContext_EndsOpenCallStacksOfReplacedContext()
+        {
+            var computer = new AsyncProfilerIndexBuilder();
+            computer.Process(new AsyncProfilerBufferBuilder(ThreadA, asyncThreadContextId: 1)
+                .Armed(Start)
+                .ResumeStack(Start + 10, dispatcher: 1, new ulong[] { 0x100 })
+                .Suspend(Start + 20)
+                .ResumeStack(Start + 30, dispatcher: 2, new ulong[] { 0x200 })
+                .Build());
+            computer.Process(new AsyncProfilerBufferBuilder(ThreadA, asyncThreadContextId: 2, startQpc: Start + 50)
+                .Armed(Start + 50)
+                .ResumeStack(Start + 60, dispatcher: 3, new ulong[] { 0x300 })
+                .Build());
+            computer.Finish();
+
+            AsyncProfilerCallStack closed = Assert.Single(computer.GetCallStacks(Key(ThreadA), Start + 15));
+            Assert.Equal(Start + 20, closed.EndQpc);
+
+            AsyncProfilerCallStack replaced = Assert.Single(computer.GetCallStacks(Key(ThreadA), Start + 40));
+            Assert.Equal(0x200UL, replaced.Frames.InstructionPointerAt(0));
+            Assert.Equal(Start + 50, replaced.EndQpc);
+
+            AsyncProfilerCallStack current = Assert.Single(computer.GetCallStacks(Key(ThreadA), Start + 70));
+            Assert.Equal(0x300UL, current.Frames.InstructionPointerAt(0));
         }
 
         [Fact]
@@ -936,7 +997,7 @@ namespace TraceEventTests
             // Process A advertises a byte-sized payload length for its resume-callstack event.
             Process(computer, ProcessA, new AsyncProfilerBufferBuilder(ThreadA)
                 .Metadata(Start, qpcFrequency: 10_000_000, qpcSync: 1, utcSync: 1, eventBufferSize: 0, wrapperCount: 16,
-                    new[] { new AsyncManifestEntry(AsyncEventID.ResumeStateMachineAsyncCallstack, 1, PayloadLengthFieldSize.Byte) })
+                    AsyncProfilerTestData.FullManifest(new AsyncManifestEntry(AsyncEventID.ResumeStateMachineAsyncCallstack, 1, PayloadLengthFieldSize.Byte)))
                 .Reset(Start + 1));
             Process(computer, ProcessA, new AsyncProfilerBufferBuilder(ThreadA, startQpc: Start + 2)
                 .RawEvent((byte)AsyncEventID.ResumeStateMachineAsyncCallstack, Start + 10, PayloadLengthFieldSize.Byte,
@@ -1472,6 +1533,42 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public void Index_FrameStateCountMismatch_FailsToDeserialize()
+        {
+            var index = new AsyncProfilerIndexBuilder().Index;
+            index.Add(Key(ThreadA), AsyncCallstackKind.StateMachineAsync, new ulong[] { 0xA, 0xB }, new[] { 1, 2, 3 },
+                dispatcherId: 1, depth: 0, continuationIndexBase: 0, wrapperCount: 0, startQpc: Start, endQpc: Start + 10,
+                new AsyncProfilerCallStack.CompletionDelta[0], new AsyncProfilerCallStack.CompletionDelta[0], new long[0]);
+
+            Assert.Throws<SerializationException>(() => RoundTrip(index));
+        }
+
+        [Theory]
+        [InlineData(-2)]
+        [InlineData(int.MaxValue)]
+        public void Index_CorruptFrameCount_FailsWithoutHugeAllocation(int corruptCount)
+        {
+            const ulong Marker = 0x1122334455667788;
+            var index = new AsyncProfilerIndexBuilder().Index;
+            index.Add(Key(ThreadA), AsyncCallstackKind.RuntimeAsync, new ulong[] { Marker }, null,
+                dispatcherId: 1, depth: 0, continuationIndexBase: 0, wrapperCount: 0, startQpc: Start, endQpc: Start + 10,
+                new AsyncProfilerCallStack.CompletionDelta[0], new AsyncProfilerCallStack.CompletionDelta[0], new long[0]);
+
+            Exception ex = Record.Exception(() => RoundTrip(index, bytes =>
+            {
+                byte[] marker = BitConverter.GetBytes(Marker);
+                int offset = Enumerable.Range(0, bytes.Length - marker.Length).Single(i => bytes.Skip(i).Take(marker.Length).SequenceEqual(marker));
+                BitConverter.GetBytes(corruptCount).CopyTo(bytes, offset - sizeof(int));
+            }));
+
+            Assert.NotNull(ex);
+            Assert.IsNotType<OutOfMemoryException>(ex);
+            if (corruptCount < 0)
+            {
+                Assert.IsType<SerializationException>(ex);
+            }
+        }
+        [Fact]
         public void Index_SerializesAndDeserializes_RoundTrip()
         {
             long utc = new DateTime(2026, 7, 1, 12, 0, 0, DateTimeKind.Utc).ToFileTimeUtc();
@@ -1573,16 +1670,18 @@ namespace TraceEventTests
             }
         }
 
-        private static AsyncProfilerCallStacksIndex RoundTrip(AsyncProfilerCallStacksIndex index)
+        private static AsyncProfilerCallStacksIndex RoundTrip(AsyncProfilerCallStacksIndex index, Action<byte[]> corrupt = null)
         {
             SerializationSettings settings = SerializationSettings.Default.WithStreamLabelWidth(StreamLabelWidth.EightBytes);
-            using (var stream = new MemoryStream())
+            using (var output = new MemoryStream())
             {
-                using (var serializer = new Serializer(new IOStreamStreamWriter(stream, settings, leaveOpen: true), index))
+                using (var serializer = new Serializer(new IOStreamStreamWriter(output, settings, leaveOpen: true), index))
                 {
                 }
 
-                stream.Position = 0;
+                byte[] bytes = output.ToArray();
+                corrupt?.Invoke(bytes);
+                var stream = new MemoryStream(bytes);
                 using (var deserializer = new Deserializer(new PinnedStreamReader(stream, settings), "AsyncProfilerCallStacksIndexRoundTrip"))
                 {
                     deserializer.RegisterType(typeof(AsyncProfilerCallStacksIndex));

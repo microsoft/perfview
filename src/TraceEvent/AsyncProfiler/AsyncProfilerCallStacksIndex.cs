@@ -731,20 +731,23 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             _dispatchers.Clear();
             InvalidateDispatcherIndexes();
 
-            int frameCount = deserializer.ReadInt();
+            int frameCount = AsyncProfilerSerialization.ReadCount(deserializer);
             for (int i = 0; i < frameCount; i++)
             {
                 _internedCallStackFrames.Add(AsyncProfilerCallStackFrames.Read(deserializer));
             }
 
-            int threadCount = deserializer.ReadInt();
+            int threadCount = AsyncProfilerSerialization.ReadCount(deserializer);
             for (int t = 0; t < threadCount; t++)
             {
                 ProcessIndex processIndex = (ProcessIndex)deserializer.ReadInt();
                 ulong osThreadId = (ulong)deserializer.ReadInt64();
-                int count = deserializer.ReadInt();
+                int count = AsyncProfilerSerialization.ReadCount(deserializer);
                 var thread = new AsyncProfilerThreadKey(processIndex, osThreadId);
-                var callStacks = new ThreadCallStacks(thread, count);
+                // The exact-size storage cannot grow, so a count too large to trust uses the growable chunked storage.
+                var callStacks = count <= AsyncProfilerSerialization.MaxInitialCapacity
+                    ? new ThreadCallStacks(thread, count)
+                    : new ThreadCallStacks(thread);
                 _threads[thread] = callStacks;
 
                 for (int i = 0; i < count; i++)
@@ -753,12 +756,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 }
             }
 
-            int processCount = deserializer.ReadInt();
+            int processCount = AsyncProfilerSerialization.ReadCount(deserializer);
             for (int i = 0; i < processCount; i++)
             {
                 ProcessIndex processIndex = (ProcessIndex)deserializer.ReadInt();
-                int epochCount = deserializer.ReadInt();
-                var epochs = new List<CompletionAvailabilityEpoch>(epochCount);
+                int epochCount = AsyncProfilerSerialization.ReadCount(deserializer);
+                var epochs = new List<CompletionAvailabilityEpoch>(AsyncProfilerSerialization.InitialCapacity(epochCount));
 
                 for (int e = 0; e < epochCount; e++)
                 {
@@ -768,7 +771,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 _completionAvailability[processIndex] = epochs;
             }
 
-            int dispatcherCount = deserializer.ReadInt();
+            int dispatcherCount = AsyncProfilerSerialization.ReadCount(deserializer);
             for (int i = 0; i < dispatcherCount; i++)
             {
                 var creationThread = new AsyncProfilerThreadKey((ProcessIndex)deserializer.ReadInt(), (ulong)deserializer.ReadInt64());
@@ -1204,36 +1207,14 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             private static AsyncProfilerCallStack.CompletionDelta[] ReadCompletions(Deserializer deserializer)
             {
-                int count = deserializer.ReadInt();
-                if (count == 0)
-                {
-                    return Array.Empty<AsyncProfilerCallStack.CompletionDelta>();
-                }
-
-                var result = new AsyncProfilerCallStack.CompletionDelta[count];
-                for (int i = 0; i < count; i++)
-                {
-                    result[i] = new AsyncProfilerCallStack.CompletionDelta(deserializer.ReadInt64(), deserializer.ReadInt());
-                }
-
-                return result;
+                int count = AsyncProfilerSerialization.ReadCount(deserializer);
+                return AsyncProfilerSerialization.ReadArray(deserializer, count, d => new AsyncProfilerCallStack.CompletionDelta(d.ReadInt64(), d.ReadInt()));
             }
 
             private static long[] ReadQpcs(Deserializer deserializer)
             {
-                int count = deserializer.ReadInt();
-                if (count == 0)
-                {
-                    return Array.Empty<long>();
-                }
-
-                var result = new long[count];
-                for (int i = 0; i < count; i++)
-                {
-                    result[i] = deserializer.ReadInt64();
-                }
-
-                return result;
+                int count = AsyncProfilerSerialization.ReadCount(deserializer);
+                return AsyncProfilerSerialization.ReadArray(deserializer, count, d => d.ReadInt64());
             }
 
             private static void Write(Serializer serializer, AsyncProfilerCallStack.CompletionDelta[] values)

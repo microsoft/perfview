@@ -1,6 +1,8 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using System;
+
 using FastSerialization;
 
 using Microsoft.Diagnostics.Tracing.Etlx;
@@ -143,38 +145,34 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         internal static AsyncProfilerCallStackFrames Read(Deserializer deserializer)
         {
             var kind = (AsyncCallstackKind)deserializer.ReadByte();
-            int frameCount = deserializer.ReadInt();
-            var instructionPointers = new ulong[frameCount];
+            int frameCount = AsyncProfilerSerialization.ReadCount(deserializer);
+            ulong[] instructionPointers = AsyncProfilerSerialization.ReadArray(deserializer, frameCount, d => (ulong)d.ReadInt64());
+            int[] frameStates = ReadOptionalArray(deserializer, d => d.ReadInt());
+            CodeAddressIndex[] codeAddresses = ReadOptionalArray(deserializer, d => (CodeAddressIndex)d.ReadInt());
 
-            for (int i = 0; i < frameCount; i++)
+            if (frameStates != null && frameStates.Length != frameCount)
             {
-                instructionPointers[i] = (ulong)deserializer.ReadInt64();
-            }
-
-            int stateCount = deserializer.ReadInt();
-            int[] frameStates = null;
-            if (stateCount >= 0)
-            {
-                frameStates = new int[stateCount];
-                for (int i = 0; i < stateCount; i++)
-                {
-                    frameStates[i] = deserializer.ReadInt();
-                }
-            }
-
-            int codeAddressCount = deserializer.ReadInt();
-            CodeAddressIndex[] codeAddresses = null;
-            if (codeAddressCount >= 0)
-            {
-                codeAddresses = new CodeAddressIndex[codeAddressCount];
-
-                for (int i = 0; i < codeAddressCount; i++)
-                {
-                    codeAddresses[i] = (CodeAddressIndex)deserializer.ReadInt();
-                }
+                throw new SerializationException("Async call-stack frame states do not match the frame count.");
             }
 
             return new AsyncProfilerCallStackFrames(kind, instructionPointers, frameStates, codeAddresses: codeAddresses);
+        }
+
+        /// <summary>Reads an array written with a -1 count for null.</summary>
+        private static T[] ReadOptionalArray<T>(Deserializer deserializer, Func<Deserializer, T> readElement)
+        {
+            int count = deserializer.ReadInt();
+            if (count == -1)
+            {
+                return null;
+            }
+
+            if (count < 0)
+            {
+                throw new SerializationException("Invalid async call-stack frame element count " + count + ".");
+            }
+
+            return AsyncProfilerSerialization.ReadArray(deserializer, count, readElement);
         }
 
         private readonly ulong[] _instructionPointers;

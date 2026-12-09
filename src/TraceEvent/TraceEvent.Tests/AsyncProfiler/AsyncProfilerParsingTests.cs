@@ -346,8 +346,10 @@ namespace TraceEventTests
         public void UnknownEventIdWithoutPayload_ReportedAsUnknown()
         {
             var buffer = new AsyncProfilerBufferBuilder()
-                .UnknownNoPayload(eventId: 250, StartQpc + 1)
-                .Method(AsyncEventID.ResumeRuntimeAsyncMethod, StartQpc + 2)
+                .Metadata(StartQpc + 1, qpcFrequency: 1, qpcSync: 1, utcSync: 1, eventBufferSize: 0, wrapperCount: 0,
+                    AsyncProfilerTestData.FullManifest(new AsyncManifestEntry((AsyncEventID)250, 1, PayloadLengthFieldSize.None)))
+                .UnknownNoPayload(eventId: 250, StartQpc + 2)
+                .Method(AsyncEventID.ResumeRuntimeAsyncMethod, StartQpc + 3)
                 .Build();
 
             var sink = new AsyncProfilerCollectingSink();
@@ -360,13 +362,66 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public void EventIdWithoutManifestEntry_StopsBuffer()
+        {
+            var buffer = new AsyncProfilerBufferBuilder()
+                .UnknownNoPayload(eventId: 250, StartQpc + 1)
+                .Method(AsyncEventID.ResumeRuntimeAsyncMethod, StartQpc + 2)
+                .Build();
+
+            var sink = new AsyncProfilerCollectingSink();
+            AsyncProfilerTraceEventParser.ParseBuffer(buffer, sink);
+
+            ParseError error = Assert.Single(sink.Errors);
+            Assert.Equal((AsyncEventID)250, error.EventId);
+            Assert.Equal(BufferHeader.Size, error.ByteOffset);
+            Assert.Empty(sink.Unknowns);
+            Assert.Empty(sink.Methods);
+        }
+
+        [Fact]
+        public void BuiltInEventWithoutEntryInFirstManifest_StopsBuffer()
+        {
+            var buffer = new AsyncProfilerBufferBuilder()
+                .Metadata(StartQpc + 1, qpcFrequency: 1, qpcSync: 1, utcSync: 1, eventBufferSize: 0, wrapperCount: 0,
+                    new[] { new AsyncManifestEntry(AsyncEventID.ResumeRuntimeAsyncMethod, 1, PayloadLengthFieldSize.None) })
+                .Method(AsyncEventID.ResumeRuntimeAsyncMethod, StartQpc + 2)
+                .Method(AsyncEventID.CompleteRuntimeAsyncMethod, StartQpc + 3)
+                .Method(AsyncEventID.ResumeRuntimeAsyncMethod, StartQpc + 4)
+                .Build();
+
+            var sink = new AsyncProfilerCollectingSink();
+            AsyncProfilerTraceEventParser.ParseBuffer(buffer, sink);
+
+            Assert.Single(sink.Metadatas);
+            Assert.Equal(AsyncEventID.CompleteRuntimeAsyncMethod, Assert.Single(sink.Errors).EventId);
+            Assert.Single(sink.Methods);
+        }
+
+        [Fact]
+        public void SubEventTimestampAfterBufferEnd_StopsBuffer()
+        {
+            byte[] buffer = new AsyncProfilerBufferBuilder()
+                .Method(AsyncEventID.ResumeRuntimeAsyncMethod, StartQpc + 2)
+                .Method(AsyncEventID.CompleteRuntimeAsyncMethod, StartQpc + 5)
+                .Build();
+            WriteUInt64At(buffer, 29, StartQpc + 4);
+
+            var sink = new AsyncProfilerCollectingSink();
+            AsyncProfilerTraceEventParser.ParseBuffer(buffer, sink);
+
+            ParseError error = Assert.Single(sink.Errors);
+            Assert.Equal(AsyncEventID.CompleteRuntimeAsyncMethod, error.EventId);
+            Assert.Equal(StartQpc + 2, error.TimestampQpc);
+            Assert.Equal(AsyncEventID.ResumeRuntimeAsyncMethod, Assert.Single(sink.Methods).EventId);
+        }
+
+        [Fact]
         public void Manifest_DrivesFramingForUnknownFutureEvent()
         {
             // Unknown ids default to no prefix; metadata supplies the future event's UShort framing.
-            var manifestEntries = new[]
-            {
-                new AsyncManifestEntry((AsyncEventID)24, 1, PayloadLengthFieldSize.UShort),
-            };
+            var manifestEntries = AsyncProfilerTestData.FullManifest(
+                new AsyncManifestEntry((AsyncEventID)24, 1, PayloadLengthFieldSize.UShort));
             var futurePayload = new byte[] { 1, 2, 3, 4, 5 };
 
             var buffer = new AsyncProfilerBufferBuilder()
@@ -390,10 +445,8 @@ namespace TraceEventTests
         public void Manifest_UnsupportedKnownEventVersion_ReportsEachRecordAndSkipsIt()
         {
             // A version bump signals an incompatible layout, so the record is framed but not decoded.
-            var entries = new[]
-            {
-                new AsyncManifestEntry(AsyncEventID.ResumeRuntimeAsyncContext, 2, PayloadLengthFieldSize.UShort),
-            };
+            var entries = AsyncProfilerTestData.FullManifest(
+                new AsyncManifestEntry(AsyncEventID.ResumeRuntimeAsyncContext, 2, PayloadLengthFieldSize.UShort));
             var payload = new byte[byte.MaxValue + 2];
             payload[0] = 0x42;
 
@@ -420,10 +473,8 @@ namespace TraceEventTests
         {
             // Metadata need not be repeated in later buffers, so the caller retains the manifest.
             var manifest = new Manifest();
-            var entries = new[]
-            {
-                new AsyncManifestEntry((AsyncEventID)24, 3, PayloadLengthFieldSize.UShort),
-            };
+            var entries = AsyncProfilerTestData.FullManifest(
+                new AsyncManifestEntry((AsyncEventID)24, 3, PayloadLengthFieldSize.UShort));
 
             var metadataBuffer = new AsyncProfilerBufferBuilder()
                 .Metadata(StartQpc + 1, qpcFrequency: 1, qpcSync: 1, utcSync: 1, eventBufferSize: 0, wrapperCount: 0, entries)
@@ -596,10 +647,8 @@ namespace TraceEventTests
         public void UndersizedMetadata_DoesNotMutateManifest_AndContinuesAtDeclaredEnd()
         {
             var manifest = new Manifest();
-            manifest.Apply(new[]
-            {
-                new AsyncManifestEntry((AsyncEventID)24, 3, PayloadLengthFieldSize.Byte),
-            });
+            manifest.Apply(AsyncProfilerTestData.FullManifest(
+                new AsyncManifestEntry((AsyncEventID)24, 3, PayloadLengthFieldSize.Byte)));
 
             // The metadata declares only qpcFrequency=1. Without payload bounds, the following context event's
             // framing bytes form a valid-looking remainder of the metadata, including a manifest entry that
@@ -628,10 +677,8 @@ namespace TraceEventTests
         public void Metadata_InvalidPayloadLengthFieldSize_DoesNotMutateManifest()
         {
             var manifest = new Manifest();
-            manifest.Apply(new[]
-            {
-                new AsyncManifestEntry((AsyncEventID)24, 3, PayloadLengthFieldSize.Byte),
-            });
+            manifest.Apply(AsyncProfilerTestData.FullManifest(
+                new AsyncManifestEntry((AsyncEventID)24, 3, PayloadLengthFieldSize.Byte)));
 
             byte[] buffer = new AsyncProfilerBufferBuilder()
                 .Metadata(StartQpc + 1, qpcFrequency: 1, qpcSync: 1, utcSync: 1, eventBufferSize: 0,
@@ -656,6 +703,14 @@ namespace TraceEventTests
         }
 
         #region private
+
+        private static void WriteUInt64At(byte[] buffer, int offset, long value)
+        {
+            for (int i = 0; i < 8; i++)
+            {
+                buffer[offset + i] = (byte)(value >> (8 * i));
+            }
+        }
 
         private static void WriteUInt32At(byte[] buffer, int offset, uint value)
         {

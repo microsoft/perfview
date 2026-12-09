@@ -140,13 +140,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             for (uint eventIndex = 0; eventIndex < header.EventCount; eventIndex++)
             {
                 if (!TryReadSubEventFrame(buffer, header, manifest, sink, ref index, ref timestampQpc,
-                    out AsyncEventID eventId, out int payloadEnd))
+                    out AsyncEventID eventId, out Manifest.Entry entry, out int payloadEnd))
                 {
                     return;
                 }
 
                 int payloadStart = index;
-                if (!TryDispatchSubEvent(eventId, timestampQpc, header, buffer, payloadStart, payloadEnd, manifest, sink))
+                if (!TryDispatchSubEvent(eventId, entry, timestampQpc, header, buffer, payloadStart, payloadEnd, manifest, sink))
                 {
                     ReportMalformedPayload(eventId, timestampQpc, header, payloadStart, sink);
                 }
@@ -199,10 +199,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// An absent prefix means the event has no payload; two-byte lengths are little-endian.
         /// </summary>
         private static bool TryReadPayloadLengthPrefix(
-            byte[] buffer, AsyncEventID eventId, Manifest manifest,
-            ref int index, int limit, out int payloadLength)
+            byte[] buffer, PayloadLengthFieldSize fieldSize, ref int index, int limit, out int payloadLength)
         {
-            switch (manifest.GetPayloadLengthFieldSize(eventId))
+            switch (fieldSize)
             {
                 case PayloadLengthFieldSize.None:
                     payloadLength = 0;
@@ -268,10 +267,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// </summary>
         private static bool TryReadSubEventFrame(
             byte[] buffer, in BufferHeader header, Manifest manifest, ISubEventSink sink,
-            ref int index, ref long timestampQpc, out AsyncEventID eventId, out int payloadEnd)
+            ref int index, ref long timestampQpc, out AsyncEventID eventId, out Manifest.Entry entry, out int payloadEnd)
         {
             int limit = (int)header.TotalSize;
             eventId = default;
+            entry = default;
             payloadEnd = 0;
             if (index >= limit)
             {
@@ -281,6 +281,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
 
             eventId = (AsyncEventID)buffer[index++];
+            entry = manifest.GetEntry(eventId);
+            if (!entry.HasEntry)
+            {
+                const string message = "Sub-event ID has no manifest entry, so the buffer cannot be decoded further";
+                sink.OnParseError(new ParseError(message, index - 1, header, timestampQpc, eventId));
+                return false;
+            }
 
             bool hasTimestampDelta =
                 AsyncProfilerBufferReader.TryReadCompressedUInt64(buffer, ref index, limit, out ulong deltaTicks);
@@ -294,9 +301,17 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 return false;
             }
 
+            // The runtime writes the last event's timestamp as the buffer end, so a later timestamp means corrupt deltas.
+            if (timestampQpc + (long)deltaTicks > header.EndTimestampQpc)
+            {
+                const string message = "Sub-event timestamp is later than the async-profiler buffer end timestamp";
+                sink.OnParseError(new ParseError(message, index, header, timestampQpc, eventId));
+                return false;
+            }
+
             timestampQpc += (long)deltaTicks;
 
-            if (!TryReadPayloadLengthPrefix(buffer, eventId, manifest, ref index, limit, out int payloadLength))
+            if (!TryReadPayloadLengthPrefix(buffer, entry.PayloadLengthFieldSize, ref index, limit, out int payloadLength))
             {
                 const string message = "Invalid or truncated sub-event payload-length prefix";
                 sink.OnParseError(new ParseError(message, index, header, timestampQpc, eventId));
@@ -319,16 +334,16 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// Returns false if the payload is malformed.
         /// </summary>
         private static bool TryDispatchSubEvent(
-            AsyncEventID eventId, long timestampQpc, in BufferHeader header,
+            AsyncEventID eventId, in Manifest.Entry entry, long timestampQpc, in BufferHeader header,
             byte[] buffer, int payloadStart, int payloadEnd, Manifest manifest, ISubEventSink sink)
         {
             int index = payloadStart;
-            if (!manifest.IsSupported(eventId))
+            if (!entry.IsSupported)
             {
                 // An incompatible layout; report this record so only its thread loses state. ParseBuffer
                 // skips the declared payload.
                 sink.OnParseError(new ParseError(
-                    $"Unsupported schema version {manifest.GetVersion(eventId)} for async-profiler event {eventId}",
+                    $"Unsupported schema version {entry.Version} for async-profiler event {eventId}",
                     payloadStart, header, timestampQpc, eventId));
                 return true;
             }

@@ -586,6 +586,7 @@ namespace TraceEventTests
                         AsyncProfilerCallStack callStack = Assert.Single(query.GetCallStacks(ProcessId, (ulong)OsThreadId, qpc));
                         CodeAddressIndex codeAddress = callStack.Frames.CodeAddressAt(0);
                         Assert.NotEqual(CodeAddressIndex.Invalid, codeAddress);
+                        Assert.Equal(0, traceLog.CodeAddresses.codeAddresses[(int)codeAddress].InclusiveCount);
                         return traceLog.CodeAddresses.Methods.FullMethodName(traceLog.CodeAddresses.MethodIndex(codeAddress));
                     }
 

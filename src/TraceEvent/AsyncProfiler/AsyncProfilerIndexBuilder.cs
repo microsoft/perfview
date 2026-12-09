@@ -110,13 +110,19 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         /// <summary>
         /// Records open call stacks with <c>EndQpc = long.MaxValue</c> so they remain queryable through trace end.
-        /// Call once after processing all events.
+        /// A call stack left open by a runtime thread context that a newer context on the same OS thread replaced
+        /// ends at the replacement's reset instead. Call once after processing all events.
         /// </summary>
         public void Finish()
         {
             foreach (KeyValuePair<ThreadContextKey, CallStacks> thread in _threads)
             {
-                CommitOpenCallStacks(thread.Key.Thread, thread.Value, long.MaxValue);
+                CallStacks state = thread.Value;
+                while (state.Top != null)
+                {
+                    CallStackBuilder builder = state.Pop();
+                    Commit(thread.Key.Thread, builder, builder.StartQpc < state.ReplacedQpc ? state.ReplacedQpc : long.MaxValue);
+                }
             }
         }
 
@@ -194,10 +200,10 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         }
 
         void ISubEventSink.OnContextSuspend(in AsyncContextEvent e) =>
-            CloseTop(ThreadContextKeyOf(e.Header), e.TimestampQpc);
+            CloseTop(ThreadContextKeyOf(e.Header), KindOf(e.IsStateMachine), e.TimestampQpc);
 
         void ISubEventSink.OnContextComplete(in AsyncContextEvent e) =>
-            CloseTop(ThreadContextKeyOf(e.Header), e.TimestampQpc);
+            CloseTop(ThreadContextKeyOf(e.Header), KindOf(e.IsStateMachine), e.TimestampQpc);
 
         void ISubEventSink.OnCallstack(in AsyncCallstackEvent e) => ProcessCallstack(e, reusablePayload: false);
 
@@ -295,9 +301,13 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return;
             }
 
-            AsyncCallstackKind kind = e.IsStateMachine ? AsyncCallstackKind.StateMachineAsync : AsyncCallstackKind.RuntimeAsync;
+            AsyncCallstackKind kind = KindOf(e.IsStateMachine);
             _index.MarkMethodCompletionObserved(_currentProcessIndex, kind, state.ConfigurationQpc);
-            state.Top?.MethodCompletions.Add(new AsyncProfilerCallStack.CompletionDelta(e.TimestampQpc, 1));
+            CallStackBuilder top = state.Top;
+            if (top != null && top.Kind == kind)
+            {
+                top.MethodCompletions.Add(new AsyncProfilerCallStack.CompletionDelta(e.TimestampQpc, 1));
+            }
         }
 
         /// <summary>Records unwind availability and completion counts for the current call stack.</summary>
@@ -309,12 +319,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 return;
             }
 
-            AsyncCallstackKind kind = e.IsStateMachine ? AsyncCallstackKind.StateMachineAsync : AsyncCallstackKind.RuntimeAsync;
+            AsyncCallstackKind kind = KindOf(e.IsStateMachine);
             _index.MarkExceptionCompletionObserved(_currentProcessIndex, kind, state.ConfigurationQpc);
-            if (e.UnwoundFrameCount > 0)
+            CallStackBuilder top = state.Top;
+            if (e.UnwoundFrameCount > 0 && top != null && top.Kind == kind)
             {
-                var completion = new AsyncProfilerCallStack.CompletionDelta(e.TimestampQpc, (int)e.UnwoundFrameCount);
-                state.Top?.ExceptionCompletions.Add(completion);
+                top.ExceptionCompletions.Add(new AsyncProfilerCallStack.CompletionDelta(e.TimestampQpc, (int)e.UnwoundFrameCount));
             }
         }
 
@@ -339,7 +349,13 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             state.Armed = true;
             state.ResetQpc = e.TimestampQpc;
+            if (e.TimestampQpc >= state.ReplacedQpc)
+            {
+                state.ReplacedQpc = long.MaxValue;
+            }
+
             state.ClearNesting();
+            MarkReplacedContexts(key, e.TimestampQpc);
         }
 
         /// <summary>Records a wrapper-index reset on the current call stack, if any.</summary>
@@ -416,6 +432,10 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         }
 
         #endregion
+
+        /// <summary>Maps an event's V1/V2 classification to its call-stack kind.</summary>
+        private static AsyncCallstackKind KindOf(bool isStateMachine) =>
+            isStateMachine ? AsyncCallstackKind.StateMachineAsync : AsyncCallstackKind.RuntimeAsync;
 
         /// <summary>Identifies the V1 and V2 call-stack events that open a nested call stack.</summary>
         private static bool IsResumeCallstack(AsyncEventID id) =>
@@ -497,11 +517,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             }
         }
 
-        /// <summary>Closes and records the current call stack when an armed thread suspends or completes it.</summary>
-        private void CloseTop(ThreadContextKey key, long timestampQpc)
+        /// <summary>Closes and records the current call stack when an armed thread suspends or completes a context of the same kind.</summary>
+        private void CloseTop(ThreadContextKey key, AsyncCallstackKind kind, long timestampQpc)
         {
             CallStacks state = GetOrCreate(key);
-            if (!state.Armed || state.Top == null)
+            if (!state.Armed || state.Top == null || state.Top.Kind != kind)
             {
                 return;
             }
@@ -520,6 +540,22 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             {
                 CallStackBuilder builder = state.Pop();
                 Commit(key, builder, endQpc);
+            }
+        }
+
+        /// <summary>
+        /// Marks earlier runtime thread contexts on the same OS thread as replaced. A reset from a new context means
+        /// the OS thread id was reused, so call stacks still open at the end of the stream cannot extend past the
+        /// reset. They stay open until then because the old context's final buffer can be delivered later.
+        /// </summary>
+        private void MarkReplacedContexts(ThreadContextKey key, long resetQpc)
+        {
+            foreach (KeyValuePair<ThreadContextKey, CallStacks> thread in _threads)
+            {
+                if (thread.Key.Thread.Equals(key.Thread) && thread.Key.AsyncThreadContextId != key.AsyncThreadContextId)
+                {
+                    thread.Value.ReplacedQpc = Math.Min(thread.Value.ReplacedQpc, resetQpc);
+                }
             }
         }
 
@@ -605,6 +641,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             /// <summary>The timestamp of the thread's last valid reset, when it adopted its current configuration.</summary>
             public long ResetQpc;
+
+            /// <summary>
+            /// The earliest reset by a newer runtime thread context on the same OS thread, or <c>long.MaxValue</c>.
+            /// Call stacks still open at the end of the stream end here. A later reset of this context clears it.
+            /// </summary>
+            public long ReplacedQpc = long.MaxValue;
 
             /// <summary>The current call stack, or null when the thread has none.</summary>
             public CallStackBuilder Top => _nesting.Count > 0 ? _nesting[_nesting.Count - 1] : null;

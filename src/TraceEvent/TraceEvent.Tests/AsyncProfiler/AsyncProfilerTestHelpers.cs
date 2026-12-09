@@ -16,6 +16,24 @@ namespace TraceEventTests
         public const ulong DefaultOsThreadId = 0x1234;
         public const long DefaultStartQpc = 1_000_000;
 
+        public static AsyncManifestEntry[] FullManifest(params AsyncManifestEntry[] overrides)
+        {
+            var entries = new List<AsyncManifestEntry>();
+            for (int id = 1; id <= AsyncEventInfo.MaxKnownEventId; id++)
+            {
+                var eventId = (AsyncEventID)id;
+                entries.Add(new AsyncManifestEntry(eventId, AsyncEventInfo.SupportedVersion, AsyncEventInfo.GetPayloadLengthFieldSize(eventId)));
+            }
+
+            foreach (AsyncManifestEntry entry in overrides)
+            {
+                entries.RemoveAll(e => e.EventId == entry.EventId);
+                entries.Add(entry);
+            }
+
+            return entries.ToArray();
+        }
+
         /// <summary>Wraps a raw buffer in the <c>AsyncEvents</c> event payload: an Int32 byte length followed by the buffer.</summary>
         public static byte[] AsyncEventsPayload(byte[] buffer)
         {

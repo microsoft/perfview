@@ -120,7 +120,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// The timestamp is not range-checked, and the count is not capped at <c>CapturedFrames.Count</c>.
         /// </summary>
         internal int GetCompletedFrameCount(long timestampQpc) =>
-            GetMethodCompletedFrameCount(timestampQpc) + GetExceptionCompletedFrameCount(timestampQpc);
+            Saturate((long)GetMethodCompletedFrameCount(timestampQpc) + GetExceptionCompletedFrameCount(timestampQpc));
 
         /// <summary>
         /// The V2 completion count derived from recorded wrapper resets and <paramref name="currentMethodIndex"/>,
@@ -134,8 +134,8 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// </remarks>
         internal int GetCompletedFrameCount(long timestampQpc, int currentMethodIndex)
         {
-            int completed = (GetWrapperResetCount(timestampQpc) * WrapperCount) + currentMethodIndex - ContinuationIndexBase;
-            return completed > 0 ? completed : 0;
+            long completed = ((long)GetWrapperResetCount(timestampQpc) * WrapperCount) + currentMethodIndex - ContinuationIndexBase;
+            return Saturate(completed);
         }
 
         /// <summary>
@@ -204,7 +204,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
         private static int SumDeltasUpTo(CompletionDelta[] deltas, long timestampQpc)
         {
-            int total = 0;
+            long total = 0;
             for (int i = 0; i < deltas.Length; i++)
             {
                 if (deltas[i].Qpc <= timestampQpc)
@@ -216,8 +216,12 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     break;
                 }
             }
-            return total;
+            return Saturate(total);
         }
+
+        /// <summary>Clamps a frame count to [0, int.MaxValue] so corrupt deltas cannot overflow or go negative.</summary>
+        private static int Saturate(long count) =>
+            count <= 0 ? 0 : count >= int.MaxValue ? int.MaxValue : (int)count;
 
         internal readonly struct CompletionDelta
         {
