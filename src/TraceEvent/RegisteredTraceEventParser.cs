@@ -156,8 +156,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             string providerName = null;
             SortedDictionary<int, List<string>> events = new SortedDictionary<int, List<string>>();
             // Versions that IncludeNonContiguousVersions looked for but could not read: KEY is the version, VALUE is the
-            // TdhGetAllEventsInformation status. Null until one is found.
-            List<KeyValuePair<int, int>> unreadVersions = null;
+            // first failing TDH status. Null until one is found.
+            SortedDictionary<int, int> unreadVersions = null;
             // We keep tasks separated by task ID
             SortedDictionary<int, TaskInfo> tasks = new SortedDictionary<int, TaskInfo>();
             // Templates: KEY is the rendered XML content of the template fields, VALUE is the template name
@@ -268,6 +268,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     // The descriptors are grouped by version, so each of those versions is read once, when the loop reaches it.
                     var versionEventInfos = new Dictionary<EVENT_DESCRIPTOR, IntPtr>();
                     int loadedVersion = -1;
+                    // The versions found below that the enumeration did not list. Null unless they are looked for.
+                    HashSet<byte> recoveredVersions = null;
 
                     // The enumeration also omits every version more than 11 above the last one it found
                     // (Microsoft-AppV-Client-StreamingUX 1 then 22-24, Microsoft-Windows-MSMPEG2VDEC 0 then 12). If asked
@@ -284,6 +286,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         }
                         var eventLogVersions = GetEventLogVersions(providerGuid);
 
+                        recoveredVersions = new HashSet<byte>();
                         var allDescriptors = new List<EVENT_DESCRIPTOR>(descriptors);
                         var reportedDescriptors = new List<EVENT_DESCRIPTOR>();
                         for (int version = 0; version <= byte.MaxValue; version++)
@@ -297,13 +300,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             int versionStatus = GetAllEventsInformation(providerGuid, (byte)version, ref versionBuffer, ref versionBufferSize, versionEventInfos, reportedDescriptors);
                             if (versionStatus != 0 && versionStatus != ERROR_NOT_FOUND)
                             {
-                                // The version may have events, and they are not enumerated, so they cannot be read one by
-                                // one either. Say so in the manifest rather than silently leave them out.
-                                if (unreadVersions == null)
-                                {
-                                    unreadVersions = new List<KeyValuePair<int, int>>();
-                                }
-                                unreadVersions.Add(new KeyValuePair<int, int>(version, versionStatus));
+                                // The version may have events. They are not enumerated, so their descriptors are not
+                                // known and they cannot be looked up one by one either. Say so rather than silently
+                                // leave them out.
+                                AddUnreadVersion(ref unreadVersions, version, versionStatus);
                             }
                             foreach (var reportedDescriptor in reportedDescriptors)
                             {
@@ -311,6 +311,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 if (reportedDescriptor.Version == version)
                                 {
                                     allEventsVersions.Add(reportedDescriptor.Version);
+                                    recoveredVersions.Add(reportedDescriptor.Version);
                                     allDescriptors.Add(reportedDescriptor);
                                 }
                             }
@@ -343,6 +344,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                             if (status != 0)
                             {
+                                // A recovered event that neither its version's batch nor TdhGetManifestEventInformation
+                                // could read this time is reported, like a version that could not be read at all.
+                                if (recoveredVersions != null && recoveredVersions.Contains(descriptor.Version))
+                                {
+                                    AddUnreadVersion(ref unreadVersions, descriptor.Version, status);
+                                }
                                 continue;
                             }
                         }
@@ -682,7 +689,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
             if (providerName == null)
             {
-                throw new ApplicationException("Could not find provider with at GUID of " + providerGuid.ToString());
+                throw new ApplicationException("Could not find provider with at GUID of " + providerGuid.ToString() +
+                    (unreadVersions != null ? "." + DescribeUnreadVersions(unreadVersions) : ""));
             }
 
             // Now write the XML using XmlWriter
@@ -803,12 +811,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 }
                 if (unreadVersions != null)
                 {
-                    var unread = new StringBuilder(" The events of these versions could not be read (TdhGetAllEventsInformation status):");
-                    foreach (var unreadVersion in unreadVersions)
-                    {
-                        unread.Append(' ').Append(unreadVersion.Key).Append(" (").Append(unreadVersion.Value).Append(')');
-                    }
-                    writer.WriteComment(unread.Append(' ').ToString());
+                    writer.WriteComment(DescribeUnreadVersions(unreadVersions) + " ");
                 }
                 writer.WriteEndElement(); // events
 
@@ -918,6 +921,30 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 default:
                     return culture.Name;
             }
+        }
+
+        // Records that the events of 'version' could not be read, keeping the first failing status.
+        private static void AddUnreadVersion(ref SortedDictionary<int, int> unreadVersions, int version, int status)
+        {
+            if (unreadVersions == null)
+            {
+                unreadVersions = new SortedDictionary<int, int>();
+            }
+            if (!unreadVersions.ContainsKey(version))
+            {
+                unreadVersions[version] = status;
+            }
+        }
+
+        // " The events of these versions could not be read (TDH status): 22 (122) 90 (13)"
+        private static string DescribeUnreadVersions(SortedDictionary<int, int> unreadVersions)
+        {
+            var unread = new StringBuilder(" The events of these versions could not be read (TDH status):");
+            foreach (var unreadVersion in unreadVersions)
+            {
+                unread.Append(' ').Append(unreadVersion.Key).Append(" (").Append(unreadVersion.Value).Append(')');
+            }
+            return unread.ToString();
         }
 
         /// <summary>
@@ -1780,7 +1807,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Reads a null-terminated Unicode string starting at 'offset' in 'buffer', refusing to read past
             // 'bufferLength'.  An offset of 0 means the string is absent (returns true with a null value); any
             // other offset that is out of range or lacks a terminator within the buffer returns false.
-            private static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
+            internal static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
             {
                 value = null;
                 if (offset == 0)
