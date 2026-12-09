@@ -97,11 +97,15 @@ not exposed as separate `TraceEvent` objects.
 changes, the runtime sends a metadata record that lists, for each record
 type, its schema version and how its payload length is encoded. TraceEvent
 keeps this list per process, because metadata does not appear in every
-batch. With it, the decoder can:
+batch. Until the first metadata record arrives, the decoder uses built-in
+layouts for the record types it knows. The first metadata record replaces
+them; later metadata records update only the record types they list. With
+this list, the decoder can:
 
 - read the fields it understands from a known record type and skip any
   fields added by a newer runtime, and
-- skip record types it does not know at all.
+- skip record types it does not know at all, as long as the metadata
+  lists them. A record type missing from the list cannot be framed.
 
 Adding fields to the end of a record keeps its schema version. A higher
 version means the layout changed in an incompatible way. TraceEvent skips
@@ -109,13 +113,25 @@ each record whose advertised version is higher than it supports and reports
 an error. The affected thread loses its async call stacks until its next
 reset record; other threads, and records of supported versions, are not
 affected. Incompatible changes to the metadata record itself, or to how
-records are framed, require a new batch-header version instead; TraceEvent
-ignores async-profiler data from batches with a version it does not
-support.
+records are framed, require a new batch-header version instead. A batch
+with a header version TraceEvent does not support is handled as an
+unreadable header (see below).
 
-**Errors.** A malformed record is skipped using its declared length. A
-damaged batch header stops decoding of that batch. The index builder then
-decides which call-stack state can still be trusted (see below).
+**Errors.** The effect depends on what is damaged:
+
+- A record whose framing is valid but whose payload cannot be read is
+  skipped using its declared length. Its thread loses its async call stacks
+  until its next reset record.
+- A record that cannot be framed, for example because of a truncated
+  length prefix, an out-of-range timestamp, or a record type missing from
+  the metadata, stops decoding of the rest of its batch. Its thread loses
+  its async call stacks until its next reset record.
+- A batch header that cannot be read, including one with an unsupported
+  version, does not identify a thread. All threads of that process lose
+  their async call stacks and wait for new metadata followed by a reset
+  record. Later valid batches cannot restore them without both.
+
+The index builder applies these rules (see Recovery below).
 
 **Not supported yet.** A call-stack record can refer to a previously sent
 call stack instead of including its frames. The decoder recognizes this
@@ -142,16 +158,23 @@ because it may be left over from a previous profiling session.
 | Method completed, exception unwind, wrapper reset | Recorded as progress of the innermost call stack (used in step 4). |
 | Context creation | Recorded as a parent/child relationship between dispatchers. |
 | Thread reset | Ends all active call stacks on the thread and starts fresh. |
-| End of trace | Ends any still-active call stacks with an open end time. |
+| End of trace | Ends any still-active call stacks with an open end time. If a new runtime thread context later reset the same OS thread, the old context's call stacks end at that reset instead. |
 
 A call stack is active from its start time up to, but not including, its
 end time. Nested call stacks overlap their outer call stack in time; the
 outer one is not split into pieces.
 
+**Required records.** Call stacks end only at suspend-context and
+complete-context records. The V2 suspend-callstack record is ignored: it
+accompanies a suspend-context record, so handling both would also end the
+enclosing call stack. A capture must therefore enable the suspend-context
+and complete-context keywords for each kind it records.
+
 **Recovery.** If decoding fails for a thread, the builder ends that
 thread's active call stacks at the failure time and ignores it until the
-next reset. If metadata is damaged, all threads of that process wait for
-new metadata. Call stacks already recorded, and other processes, are not
+next reset. If metadata or a batch header is damaged, all threads of that
+process end their active call stacks and wait for new metadata and then a
+reset. Call stacks already recorded, and other processes, are not
 affected. Untrusted periods remain gaps; they are never filled with a
 nearby call stack.
 
@@ -225,10 +248,14 @@ is not enough to join; the frames around it must match too. A join point
 can identify which method is about to run without proving it has started;
 such a frame is labeled as a dispatch target, not as executing.
 
-For V2 there is also a fallback for stacks without a wrapper. It is used
-only when the evidence is unambiguous: exactly one active call stack that
-is the most recent on the thread, completion events available, and no
-conflicting physical frames.
+For V2 there is also a fallback for a dispatch without a wrapper. It is
+used only when the evidence is unambiguous: the call stack is the most
+recent on the thread, completion events are available, its dispatch pair
+is verified, and no physical frames conflict. When the whole physical
+stack has no wrapper, exactly one call stack must be active. A
+wrapper-free inner dispatch below the wrapper of an enclosing call stack
+is also joined this way, and stitching then continues with the enclosing
+call stack.
 
 **What is not invented.** If the physical stack is truncated and cannot be
 matched, its missing root is shown as `BROKEN`. If no async call stack is
@@ -322,7 +349,11 @@ between that V2 call stack and the completer; the completer itself stays
 visible. This requires the completer to be a resolved frame from the same
 runtime as the hop. `TaskCompletionSource` completion chains are left to
 the resumption-bridge rules, and this fold runs after all other cleanup
-so it never pre-empts them.
+so it never pre-empts them. When the hop and its completer run inside a
+thread-pool dispatch whose span also contains a verified task-completion
+sequence, the resumption-bridge rule handles the whole span first and
+folds the completer with it, for example a timer callback such as
+`TimerQueueTimer.Fire`. The thread-pool entry stays visible.
 
 V1 tasks have a similar step: when a faulted or canceled V1 task's builder
 (`SetException`) starts a fault span, the `TrySetException` or
@@ -447,8 +478,17 @@ called reentrantly.
 
 - Recorded V1 frames resolve to the method start, not the `await`
   location. Compiler states are not mapped to IL offsets or source lines.
+- Normalization folds a V1 state machine's `MoveNext` into a physical
+  kickoff method from the same module with the same name. Overloads are
+  not distinguished, because the state machine does not record its kickoff
+  signature. If the real kickoff was inlined into a forwarding overload,
+  the work is attributed to that overload, consistent with how inlined
+  frames appear elsewhere.
 - Stitching can only use what was captured. Lost events, sessions started
-  late, or untrusted periods produce plain physical stacks, not guesses.
+  late, or untrusted periods leave gaps without async-profiler stitching;
+  they are never filled with guesses. In those gaps the standalone builder
+  produces the physical stack, while the thread-time computers fall back
+  to their Task (TPL) or physical stacks as usual.
 - References to previously sent call stacks (zero-frame call-stack
   records) are not resolved. The runtime does not emit them yet.
 - A call stack still active at the end of the trace has an open end time;
@@ -463,7 +503,10 @@ called reentrantly.
   can cross two boundaries but records only one reset, so later samples
   in that call stack can show already-unwound methods as callers. Such
   deep unwinds are rare. A runtime fix to record one reset per crossed
-  boundary is planned; enable method-completion events to avoid the issue.
+  boundary is planned. To avoid the issue, enable both the V2
+  method-completion and V2 exception-unwind events: once method-completion
+  events are observed, progress is counted from the recorded events, and
+  without unwind events the unwound methods are not counted.
 
 ## Implementation map
 
