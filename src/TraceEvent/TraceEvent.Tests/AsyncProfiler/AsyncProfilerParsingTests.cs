@@ -442,6 +442,32 @@ namespace TraceEventTests
         }
 
         [Fact]
+        public void Manifest_UShortPayloadLengthWithAppendedFields_DecodesKnownFieldsAndNextRecord()
+        {
+            var entries = AsyncProfilerTestData.FullManifest(
+                new AsyncManifestEntry(AsyncEventID.ResumeRuntimeAsyncContext, AsyncEventInfo.SupportedVersion, PayloadLengthFieldSize.UShort));
+            var payload = new byte[byte.MaxValue + 2];
+            payload[0] = 0x42;
+            for (int i = 1; i < payload.Length; i++)
+            {
+                payload[i] = 0xFF;
+            }
+
+            var buffer = new AsyncProfilerBufferBuilder()
+                .Metadata(StartQpc + 1, qpcFrequency: 1, qpcSync: 1, utcSync: 1, eventBufferSize: 0, wrapperCount: 0, entries)
+                .RawEvent((byte)AsyncEventID.ResumeRuntimeAsyncContext, StartQpc + 2, PayloadLengthFieldSize.UShort, payload)
+                .Method(AsyncEventID.CompleteRuntimeAsyncMethod, StartQpc + 3)
+                .Build();
+
+            var sink = new AsyncProfilerCollectingSink();
+            AsyncProfilerTraceEventParser.ParseBuffer(buffer, sink);
+
+            Assert.Empty(sink.Errors);
+            Assert.Equal(0x42UL, Assert.Single(sink.ContextResumes).DispatcherId);
+            Assert.Equal(StartQpc + 3, Assert.Single(sink.Methods).TimestampQpc);
+        }
+
+        [Fact]
         public void Manifest_UnsupportedKnownEventVersion_ReportsEachRecordAndSkipsIt()
         {
             // A version bump signals an incompatible layout, so the record is framed but not decoded.
