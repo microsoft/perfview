@@ -26,8 +26,7 @@ namespace TraceEventBenchmarks
     /// <summary>Call-stack rates and trace durations used to compare end-to-end scaling.</summary>
     /// <remarks>
     /// Realistic and High both span 30 seconds (10,000 and 100,000 contexts per second); Extreme spans 10 seconds at
-    /// 1,000,000 contexts per second. CPU samples are emitted at 1 kHz, so the no-profiler control trace depends only
-    /// on the duration.
+    /// 1,000,000 contexts per second. CPU samples are emitted at 1 kHz.
     /// </remarks>
     public enum AsyncProfilerWorkloadProfile
     {
@@ -330,8 +329,14 @@ namespace TraceEventBenchmarks
             int bufferCount = ContextCount / ContextsPerBuffer;
             for (int bufferIndex = 0; bufferIndex < bufferCount; bufferIndex++)
             {
-                int firstContext = contextIndex;
-                long bufferStartQpc = ContextStartQpc(firstContext);
+                if (!includeProfilerData)
+                {
+                    contextIndex += ContextsPerBuffer;
+                    WriteSampleBlock(writer, ref sequence, ref sampleIndex, ContextStartQpc(contextIndex), outerPayload: null);
+                    continue;
+                }
+
+                long bufferStartQpc = ContextStartQpc(contextIndex);
                 var asyncBuffer = new AsyncProfilerBufferBuilder(OsThreadId, 0x0BADF00D, bufferStartQpc);
                 if (bufferIndex == 0)
                 {
@@ -367,36 +372,7 @@ namespace TraceEventBenchmarks
                 }
 
                 byte[] outerPayload = AsyncProfilerTestData.AsyncEventsPayload(asyncBuffer.Build());
-                long bufferEndQpc = ContextStartQpc(contextIndex);
-                writer.WriteEventBlock(block =>
-                {
-                    long nextBufferStartQpc = bufferEndQpc;
-                    while (sampleIndex < CpuSampleCount)
-                    {
-                        bool unmatched = IsUnmatchedSample(sampleIndex);
-                        long sampleQpc = StartQpc + ((long)sampleIndex * QpcFrequency / 1_000);
-                        if (!unmatched)
-                        {
-                            sampleQpc++;
-                        }
-                        if (sampleQpc >= nextBufferStartQpc)
-                        {
-                            break;
-                        }
-
-                        int contextAtSample = sampleIndex * ContextsPerSample;
-                        int stackId = unmatched
-                            ? UnmatchedStackId
-                            : StackId(KindForContext(contextAtSample), AsyncStackIndex(contextAtSample));
-                        block.WriteEventBlob(EventOptions(2, sequence++, sampleQpc, stackId),
-                            w => w.Write((int)ClrThreadSampleType.Managed));
-                        sampleIndex++;
-                    }
-                    if (includeProfilerData)
-                    {
-                        block.WriteEventBlob(EventOptions(1, sequence++, bufferEndQpc), w => w.Write(outerPayload));
-                    }
-                });
+                WriteSampleBlock(writer, ref sequence, ref sampleIndex, ContextStartQpc(contextIndex), outerPayload);
             }
 
             writer.WriteEventBlock(block =>
@@ -405,6 +381,43 @@ namespace TraceEventBenchmarks
                 block.WriteEventBlob(EventOptions(2, sequence, sentinelQpc, stackId: 1),
                     w => w.Write((int)ClrThreadSampleType.Managed));
             });
+        }
+
+        // Writes the CPU samples before bufferEndQpc, followed by the async buffer when outerPayload is non-null.
+        private void WriteSampleBlock(EventPipeWriterV6 writer, ref int sequence, ref int sampleIndex, long bufferEndQpc, byte[] outerPayload)
+        {
+            int blockSequence = sequence;
+            int blockSampleIndex = sampleIndex;
+            writer.WriteEventBlock(block =>
+            {
+                while (blockSampleIndex < CpuSampleCount)
+                {
+                    bool unmatched = IsUnmatchedSample(blockSampleIndex);
+                    long sampleQpc = StartQpc + ((long)blockSampleIndex * QpcFrequency / 1_000);
+                    if (!unmatched)
+                    {
+                        sampleQpc++;
+                    }
+                    if (sampleQpc >= bufferEndQpc)
+                    {
+                        break;
+                    }
+
+                    int contextAtSample = blockSampleIndex * ContextsPerSample;
+                    int stackId = unmatched
+                        ? UnmatchedStackId
+                        : StackId(KindForContext(contextAtSample), AsyncStackIndex(contextAtSample));
+                    block.WriteEventBlob(EventOptions(2, blockSequence++, sampleQpc, stackId),
+                        w => w.Write((int)ClrThreadSampleType.Managed));
+                    blockSampleIndex++;
+                }
+                if (outerPayload != null)
+                {
+                    block.WriteEventBlob(EventOptions(1, blockSequence++, bufferEndQpc), w => w.Write(outerPayload));
+                }
+            });
+            sequence = blockSequence;
+            sampleIndex = blockSampleIndex;
         }
 
         private void ValidateRawInput()

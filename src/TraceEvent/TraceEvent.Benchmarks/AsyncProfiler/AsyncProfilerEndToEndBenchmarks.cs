@@ -149,17 +149,21 @@ namespace TraceEventBenchmarks
 
     /// <summary>No-profiler control for <see cref="AsyncProfilerEndToEndBenchmarks"/>: the same CPU samples without async data.</summary>
     /// <remarks>
-    /// The control trace contains only 1 kHz CPU samples, so its size depends only on the workload duration, not on
-    /// <see cref="AsyncProfilerKindMode"/> or the context rate. <see cref="AsyncProfilerWorkloadProfile.Realistic"/> and
-    /// <see cref="AsyncProfilerWorkloadProfile.High"/> share the same 30-second duration and therefore produce equivalent
-    /// controls, so only <see cref="AsyncProfilerWorkloadProfile.Realistic"/> (30 s) and
-    /// <see cref="AsyncProfilerWorkloadProfile.Extreme"/> (10 s) are measured.
+    /// Each control is written from the fixture matching the profiler case, so it has the same CPU samples, physical
+    /// stacks, and event-block boundaries; only the async profiler buffers are omitted.
     /// </remarks>
     [MemoryDiagnoser]
     public class AsyncProfilerEndToEndControlBenchmarks
     {
-        /// <summary>Workload duration; see the class remarks for why High is omitted.</summary>
-        [Params(AsyncProfilerWorkloadProfile.Realistic, AsyncProfilerWorkloadProfile.Extreme)]
+        /// <summary>Instrumentation families whose physical stacks the control samples reference.</summary>
+        [Params(AsyncProfilerKindMode.V2Only, AsyncProfilerKindMode.V1Only, AsyncProfilerKindMode.Mixed)]
+        public AsyncProfilerKindMode KindMode { get; set; }
+
+        /// <summary>Synthetic input scale matching the profiler case.</summary>
+        [Params(
+            AsyncProfilerWorkloadProfile.Realistic,
+            AsyncProfilerWorkloadProfile.High,
+            AsyncProfilerWorkloadProfile.Extreme)]
         public AsyncProfilerWorkloadProfile WorkloadProfile { get; set; }
 
         [GlobalSetup(Target = nameof(NetTraceToEtlxWithoutAsync))]
@@ -231,10 +235,9 @@ namespace TraceEventBenchmarks
 
         #region private
 
-        // KindMode only changes which stack IDs the control's CPU samples reference, not their count or size.
         private AsyncProfilerEndToEndFixture CreateFixture()
         {
-            return AsyncProfilerEndToEndFixture.Create(WorkloadProfile, AsyncProfilerKindMode.V2Only);
+            return AsyncProfilerEndToEndFixture.Create(WorkloadProfile, KindMode);
         }
 
         private void CreateEtlx()
