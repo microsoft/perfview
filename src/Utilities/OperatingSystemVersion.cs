@@ -48,6 +48,14 @@ namespace Microsoft.Diagnostics.Utilities
             return osVersion >= requiredOSVersion;
         }
 
+        /// <summary>
+        /// The Windows build number, read with RtlGetVersion, which reports the true version on every runtime.
+        /// </summary>
+        public static uint BuildNumber
+        {
+            get { return GetWindowsVersion().dwBuildNumber; }
+        }
+
         #region private
         private static RTL_OSVERSIONINFO GetWindowsVersion()
         {

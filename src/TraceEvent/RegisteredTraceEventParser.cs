@@ -172,21 +172,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             {
                 if (status == 0)
                 {
-                    const int NumberOfEventsOffset = 0;
-                    const int FirstDescriptorOffset = 8;
-                    // The count is read only if TDH filled the header, and a count whose descriptors do not fit in
-                    // the bytes TDH filled is treated as no events.
-                    int enumFilledSize = Math.Min(enumSize, buffer.Length);
-                    int eventCount = enumFilledSize >= FirstDescriptorOffset ? BitConverter.ToInt32(buffer, NumberOfEventsOffset) : 0;
-                    if (eventCount < 0 || FirstDescriptorOffset + (long)eventCount * sizeof(EVENT_DESCRIPTOR) > enumFilledSize)
-                    {
-                        eventCount = 0;
-                    }
-                    var descriptors = new EVENT_DESCRIPTOR[eventCount];
-                    fixed (EVENT_DESCRIPTOR* pDescriptors = descriptors)
-                    {
-                        Marshal.Copy(buffer, FirstDescriptorOffset, (IntPtr)pDescriptors, descriptors.Length * sizeof(EVENT_DESCRIPTOR));
-                    }
+                    EVENT_DESCRIPTOR[] descriptors = ReadEventDescriptors(buffer, enumSize);
 
                     // Events in the win:EventlogClassic keyword keep their Event Log message ids (Severity|Facility|Code).
                     // mc.exe packs them into the descriptor's Id (bits 0-15), Version (bits 16-23) and Opcode (bits 24-31),
@@ -207,6 +193,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     var versionEventInfos = new Dictionary<EVENT_DESCRIPTOR, IntPtr>();
                     int loadedVersion = -1;
                     int versionFilledSize = 0;      // The bytes of versionBuffer that TdhGetAllEventsInformation filled.
+                    HashSet<EVENT_DESCRIPTOR> sharedIdAndVersion = FindDescriptorsSharingIdAndVersion(descriptors);
 
                     foreach (var descriptor in descriptors)
                     {
@@ -220,6 +207,14 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         int manifestFilledSize = 0;     // The bytes of buffer that TdhGetManifestEventInformation filled.
                         if (!versionEventInfos.TryGetValue(descriptor, out versionEventInfo))
                         {
+                            // TdhGetAllEventsInformation read this version but left this event out, because its TRACE_EVENT_INFO
+                            // did not fit. TdhGetManifestEventInformation would give an event that shares its Id and Version
+                            // the first such event's fields, so skip it.
+                            if (versionFilledSize != 0 && classicVersions.Contains(descriptor.Version) && sharedIdAndVersion.Contains(descriptor))
+                            {
+                                continue;
+                            }
+
                             for (; ; )
                             {
                                 manifestFilledSize = buffer.Length;
@@ -389,24 +384,18 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                             // Process properties and build template content using XmlWriter
                             string templateName = null;
-                            if (eventInfo->TopLevelPropertyCount != 0)
+                            // A malformed TRACE_EVENT_INFO gets no template.  Its names and references are checked before any
+                            // of its maps are read, so that a rejected template leaves no maps or strings behind.
+                            string[] propertyNames;
+                            if (eventInfo->TopLevelPropertyCount != 0 && TryReadTemplatePropertyNames(eventInfoBuff, eventInfoLength, out propertyNames))
                             {
-                                string[] propertyNames = new string[eventInfo->TopLevelPropertyCount];
                                 var templateSb = new StringBuilder();
-                                // A property whose name, count or length cannot be read leaves the event without a template.
-                                bool templateWritten = true;
                                 using (var tw = XmlWriter.Create(templateSb, fragmentSettings))
                                 {
                                     for (int j = 0; j < eventInfo->TopLevelPropertyCount; j++)
                                     {
                                         EVENT_PROPERTY_INFO* propertyInfo = &propertyInfos[j];
-                                        string propertyName;
-                                        if (!TdhEventParser.TryReadUnicodeString(eventInfoBuff, propertyInfo->NameOffset, eventInfoLength, out propertyName) || propertyName == null)
-                                        {
-                                            templateWritten = false;
-                                            break;
-                                        }
-                                        propertyNames[j] = propertyName;
+                                        string propertyName = propertyNames[j];
                                         string mapAttrib = null;
 
                                         // Deal with any maps (bit fields or enumerations).  A map name that cannot be read is
@@ -492,23 +481,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                         string countAttrib = null;
                                         string lengthAttrib = null;
 
-                                        // The count or length names an earlier property.
+                                        // TryReadTemplatePropertyNames checked that the count or length names an earlier property.
                                         if ((propertyInfo->Flags & PROPERTY_FLAGS.ParamCount) != 0)
                                         {
-                                            if (propertyInfo->CountOrCountIndex >= j)
-                                            {
-                                                templateWritten = false;
-                                                break;
-                                            }
                                             countAttrib = propertyNames[propertyInfo->CountOrCountIndex];
                                         }
                                         else if ((propertyInfo->Flags & PROPERTY_FLAGS.ParamLength) != 0)
                                         {
-                                            if (propertyInfo->LengthOrLengthIndex >= j)
-                                            {
-                                                templateWritten = false;
-                                                break;
-                                            }
                                             lengthAttrib = propertyNames[propertyInfo->LengthOrLengthIndex];
                                         }
 
@@ -539,20 +518,17 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     }
                                 }
 
-                                // Template dedup using rendered content.  A malformed TRACE_EVENT_INFO gets no template.
-                                if (templateWritten)
+                                // Template dedup using rendered content
+                                string templateContent = templateSb.ToString();
+                                if (!templateIntern.TryGetValue(templateContent, out templateName))
                                 {
-                                    string templateContent = templateSb.ToString();
-                                    if (!templateIntern.TryGetValue(templateContent, out templateName))
+                                    templateName = eventName + "Args";
+                                    if (eventInfo->EventDescriptor.Version > 0)
                                     {
-                                        templateName = eventName + "Args";
-                                        if (eventInfo->EventDescriptor.Version > 0)
-                                        {
-                                            templateName += "_V" + eventInfo->EventDescriptor.Version;
-                                        }
-
-                                        templateIntern[templateContent] = templateName;
+                                        templateName += "_V" + eventInfo->EventDescriptor.Version;
                                     }
+
+                                    templateIntern[templateContent] = templateName;
                                 }
                             }
 
@@ -873,6 +849,87 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
 
             return size;
+        }
+
+        /// <summary>
+        /// Reads the EVENT_DESCRIPTORs from a TdhEnumerateManifestProviderEvents result, the first 'filledSize' bytes of
+        /// 'buffer': an event count at offset 0, then that many descriptors from offset 8.  Returns no descriptors if the
+        /// count is not positive, or if the header or the descriptors do not fit in those bytes.
+        /// </summary>
+        internal static EVENT_DESCRIPTOR[] ReadEventDescriptors(byte[] buffer, int filledSize)
+        {
+            const int NumberOfEventsOffset = 0;
+            const int FirstDescriptorOffset = 8;
+            filledSize = Math.Min(filledSize, buffer.Length);
+            int eventCount = filledSize >= FirstDescriptorOffset ? BitConverter.ToInt32(buffer, NumberOfEventsOffset) : 0;
+            // Marshal.Copy rejects the null pointer that pinning an empty array gives, even for a length of 0.
+            if (eventCount <= 0 || FirstDescriptorOffset + (long)eventCount * sizeof(EVENT_DESCRIPTOR) > filledSize)
+            {
+                return new EVENT_DESCRIPTOR[0];
+            }
+
+            var descriptors = new EVENT_DESCRIPTOR[eventCount];
+            fixed (EVENT_DESCRIPTOR* pDescriptors = descriptors)
+            {
+                Marshal.Copy(buffer, FirstDescriptorOffset, (IntPtr)pDescriptors, descriptors.Length * sizeof(EVENT_DESCRIPTOR));
+            }
+            return descriptors;
+        }
+
+        /// <summary>
+        /// Returns the descriptors in 'descriptors' that share their Id and Version with another descriptor there.
+        /// </summary>
+        internal static HashSet<EVENT_DESCRIPTOR> FindDescriptorsSharingIdAndVersion(EVENT_DESCRIPTOR[] descriptors)
+        {
+            var counts = new Dictionary<int, int>();
+            foreach (var descriptor in descriptors)
+            {
+                int key = descriptor.Id << 8 | descriptor.Version;
+                int count;
+                counts.TryGetValue(key, out count);
+                counts[key] = count + 1;
+            }
+
+            var shared = new HashSet<EVENT_DESCRIPTOR>();
+            foreach (var descriptor in descriptors)
+            {
+                if (counts[descriptor.Id << 8 | descriptor.Version] > 1)
+                {
+                    shared.Add(descriptor);
+                }
+            }
+            return shared;
+        }
+
+        /// <summary>
+        /// Reads the names of the top-level properties of the TRACE_EVENT_INFO at 'eventInfoBuff', which ValidateEventInfo
+        /// accepted within 'eventInfoLength' bytes.  Returns false if a name cannot be read, or a count or length does not
+        /// name an earlier property; such an event gets no template.
+        /// </summary>
+        internal static bool TryReadTemplatePropertyNames(byte* eventInfoBuff, int eventInfoLength, out string[] propertyNames)
+        {
+            var eventInfo = (TRACE_EVENT_INFO*)eventInfoBuff;
+            EVENT_PROPERTY_INFO* propertyInfos = &eventInfo->EventPropertyInfoArray;
+            propertyNames = new string[eventInfo->TopLevelPropertyCount];
+            for (int j = 0; j < propertyNames.Length; j++)
+            {
+                EVENT_PROPERTY_INFO* propertyInfo = &propertyInfos[j];
+                if (!TdhEventParser.TryReadUnicodeString(eventInfoBuff, propertyInfo->NameOffset, eventInfoLength, out propertyNames[j]) || propertyNames[j] == null)
+                {
+                    propertyNames = null;
+                    return false;
+                }
+
+                // The template writes the count if both flags are set, so only then is the length unused.
+                bool hasCount = (propertyInfo->Flags & PROPERTY_FLAGS.ParamCount) != 0;
+                if ((hasCount && propertyInfo->CountOrCountIndex >= j) ||
+                    (!hasCount && (propertyInfo->Flags & PROPERTY_FLAGS.ParamLength) != 0 && propertyInfo->LengthOrLengthIndex >= j))
+                {
+                    propertyNames = null;
+                    return false;
+                }
+            }
+            return true;
         }
 
         /// <summary>

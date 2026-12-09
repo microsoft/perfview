@@ -239,9 +239,10 @@ namespace TraceEventTests
 
         /// <summary>
         /// Test that an event's manifest name is kept. Application Error event 1000 is named UserCrashLog, while its
-        /// symbol comes from its task, ApplicationCrashingEvents.
+        /// symbol comes from its task, ApplicationCrashingEvents.  TDH decodes event names only on Windows 10 1709 (build
+        /// 16299) and later.
         /// </summary>
-        [WindowsFact]
+        [WindowsBuildFact(16299)]
         public void GetManifestForRegisteredProvider_IncludesEventName()
         {
             string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Application Error");
@@ -436,6 +437,88 @@ namespace TraceEventTests
                 // A negative entry count.
                 eventMap->EntryCount = -1;
                 Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, buffer.Length));
+            }
+        }
+
+        /// <summary>
+        /// Test that ReadEventDescriptors reads a TdhEnumerateManifestProviderEvents result, and returns no descriptors,
+        /// without throwing, for a zero or negative count, a count whose descriptors do not fit, or an unfilled header.
+        /// </summary>
+        [Fact]
+        public unsafe void ReadEventDescriptors_ReturnsNoneForCountsThatDoNotFit()
+        {
+            int descriptorSize = sizeof(RegisteredTraceEventParser.EVENT_DESCRIPTOR);
+            byte[] buffer = new byte[8 + 2 * descriptorSize];
+            BitConverter.GetBytes(13).CopyTo(buffer, 8);                    // First descriptor's Id
+            BitConverter.GetBytes(14).CopyTo(buffer, 8 + descriptorSize);   // Second descriptor's Id
+
+            BitConverter.GetBytes(2).CopyTo(buffer, 0);
+            RegisteredTraceEventParser.EVENT_DESCRIPTOR[] descriptors = RegisteredTraceEventParser.ReadEventDescriptors(buffer, buffer.Length);
+            Assert.Equal(new ushort[] { 13, 14 }, descriptors.Select(d => d.Id));
+
+            // The second descriptor is not in the filled bytes.
+            Assert.Empty(RegisteredTraceEventParser.ReadEventDescriptors(buffer, buffer.Length - 1));
+
+            // The header is not filled.
+            Assert.Empty(RegisteredTraceEventParser.ReadEventDescriptors(buffer, 7));
+
+            BitConverter.GetBytes(0).CopyTo(buffer, 0);
+            Assert.Empty(RegisteredTraceEventParser.ReadEventDescriptors(buffer, buffer.Length));
+
+            BitConverter.GetBytes(-1).CopyTo(buffer, 0);
+            Assert.Empty(RegisteredTraceEventParser.ReadEventDescriptors(buffer, buffer.Length));
+        }
+
+        /// <summary>
+        /// Test that FindDescriptorsSharingIdAndVersion finds the classic events that TdhGetManifestEventInformation cannot
+        /// tell apart, such as Kerberos event 13's two message ids, and no others.
+        /// </summary>
+        [Fact]
+        public void FindDescriptorsSharingIdAndVersion_FindsOnlySiblings()
+        {
+            var info = new RegisteredTraceEventParser.EVENT_DESCRIPTOR { Id = 13, Version = 0, Opcode = 0 };
+            var error = new RegisteredTraceEventParser.EVENT_DESCRIPTOR { Id = 13, Version = 0, Opcode = 128 };
+            var otherVersion = new RegisteredTraceEventParser.EVENT_DESCRIPTOR { Id = 13, Version = 1 };
+            var otherId = new RegisteredTraceEventParser.EVENT_DESCRIPTOR { Id = 14, Version = 0 };
+
+            var shared = RegisteredTraceEventParser.FindDescriptorsSharingIdAndVersion(new[] { info, error, otherVersion, otherId });
+
+            Assert.Equal(2, shared.Count);
+            Assert.Contains(info, shared);
+            Assert.Contains(error, shared);
+        }
+
+        /// <summary>
+        /// Test that TryReadTemplatePropertyNames, which GetManifestForRegisteredProvider calls before reading any map, reads
+        /// the property names and rejects an unreadable name or a count or length that does not name an earlier property.
+        /// </summary>
+        [Fact]
+        public unsafe void TryReadTemplatePropertyNames_RejectsUnreadableNamesAndForwardReferences()
+        {
+            byte[] buffer = CreateSinglePropertyEventInfoBuffer();
+            fixed (byte* eventInfoBuffer = buffer)
+            {
+                var eventInfo = (RegisteredTraceEventParser.TRACE_EVENT_INFO*)eventInfoBuffer;
+                RegisteredTraceEventParser.EVENT_PROPERTY_INFO* property = &eventInfo->EventPropertyInfoArray;
+                string[] names;
+
+                Assert.True(RegisteredTraceEventParser.TryReadTemplatePropertyNames(eventInfoBuffer, buffer.Length, out names));
+                Assert.Equal(new[] { "Field" }, names);
+
+                // A count that names the property itself.
+                property->Flags = RegisteredTraceEventParser.PROPERTY_FLAGS.ParamCount;
+                property->CountOrCountIndex = 0;
+                Assert.False(RegisteredTraceEventParser.TryReadTemplatePropertyNames(eventInfoBuffer, buffer.Length, out names));
+
+                // A length that names the property itself.
+                property->Flags = RegisteredTraceEventParser.PROPERTY_FLAGS.ParamLength;
+                property->LengthOrLengthIndex = 0;
+                Assert.False(RegisteredTraceEventParser.TryReadTemplatePropertyNames(eventInfoBuffer, buffer.Length, out names));
+
+                // A name outside the buffer.
+                property->Flags = 0;
+                property->NameOffset = buffer.Length + 2;
+                Assert.False(RegisteredTraceEventParser.TryReadTemplatePropertyNames(eventInfoBuffer, buffer.Length, out names));
             }
         }
 
