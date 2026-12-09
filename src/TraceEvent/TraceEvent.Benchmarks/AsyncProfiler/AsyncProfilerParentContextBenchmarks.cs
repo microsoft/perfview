@@ -78,9 +78,9 @@ namespace TraceEventBenchmarks
         private int StitchWithOptionalParentContexts(
             AsyncProfilerCallStacksIndex index, IReadOnlyList<AsyncProfilerCallStack> segments, int maximumDepth)
         {
-            bool parentContextsAvailable = index.HasDispatcherRecords && _parentContextBuilder.HasParentContextsToAdd(index, segments);
-            Stitch(segments, parentContextsAvailable ? _placements : null);
-            if (!parentContextsAvailable)
+            bool parentContextsEnabled = index.HasDispatcherRecords;
+            Stitch(segments, parentContextsEnabled ? _placements : null);
+            if (!parentContextsEnabled || _placements.Count == 0)
             {
                 return _output.Count;
             }

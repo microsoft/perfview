@@ -16,33 +16,6 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         internal const int DefaultMaximumDepth = 8;
 
         /// <summary>
-        /// Returns true if an active call stack has a recorded parent outside the active call-stack list.
-        /// </summary>
-        internal bool HasParentContextsToAdd(
-            AsyncProfilerCallStacksIndex index,
-            IReadOnlyList<AsyncProfilerCallStack> activeCallStacks)
-        {
-            for (int i = 0; i < activeCallStacks.Count; i++)
-            {
-                AsyncProfilerCallStack child = activeCallStacks[i];
-                if (!TryGetParent(index, child, out AsyncProfilerCallStack parent, out _))
-                {
-                    continue;
-                }
-
-                var parentIdentity = new CallStackIdentity(parent);
-                if (Contains(activeCallStacks, parentIdentity))
-                {
-                    continue;
-                }
-
-                return true;
-            }
-
-            return false;
-        }
-
-        /// <summary>
         /// Adds missing parent contexts at each placed call stack's root in <paramref name="frames"/>.
         /// Follows at most <paramref name="maximumDepth"/> parent links for each placed call stack.
         /// </summary>
@@ -205,21 +178,6 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             for (int i = 0; i < identities.Count; i++)
             {
                 if (identities[i].Equals(candidate))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private static bool Contains(
-            IReadOnlyList<AsyncProfilerCallStack> callStacks,
-            CallStackIdentity candidate)
-        {
-            for (int i = 0; i < callStacks.Count; i++)
-            {
-                if (new CallStackIdentity(callStacks[i]).Equals(candidate))
                 {
                     return true;
                 }

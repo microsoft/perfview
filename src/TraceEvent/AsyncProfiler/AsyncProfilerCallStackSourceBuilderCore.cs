@@ -113,19 +113,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
 
             m_sampleDiagnostics.MessageLimit = m_diagnostics.RemainingMessageCapacity;
             bool parentContextsEnabled = m_transforms.EnableParentContexts && m_index.HasDispatcherRecords;
-            bool parentContextsAvailable = false;
-            if (parentContextsEnabled)
+            if (parentContextsEnabled && m_parentContextBuilder == null)
             {
-                if (m_parentContextBuilder == null)
-                {
-                    m_parentContextBuilder = new AsyncProfilerParentContextBuilder();
-                }
-
-                parentContextsAvailable = m_parentContextBuilder.HasParentContextsToAdd(m_index, m_segments);
+                m_parentContextBuilder = new AsyncProfilerParentContextBuilder();
             }
 
-            // Parent contexts need placements even when none are available yet: a call stack the stitcher rejects
-            // can still be another active call stack's recorded parent.
             bool collectPlacements = parentContextsEnabled || m_transforms.EnableNormalization || m_transforms.EnableInfrastructureCleanup;
 
             List<AsyncProfilerCallStackPlacement> segmentPlacements = null;
@@ -173,16 +165,11 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                     m_sampleDiagnostics.AddTo(m_diagnostics);
                     return false;
                 }
-
-                // A rejected call stack was stale only at sample time. When it is another active call stack's
-                // recorded parent, its history at child creation is still valid, so it can now be added as one.
-                if (!parentContextsAvailable && parentContextsEnabled)
-                {
-                    parentContextsAvailable = m_parentContextBuilder.HasParentContextsToAdd(m_index, m_segments);
-                }
             }
 
-            if (parentContextsAvailable)
+            // A rejected call stack was stale only at sample time. When it is another active call stack's
+            // recorded parent, its history at child creation is still valid, so it can be added as one.
+            if (parentContextsEnabled && segmentPlacements.Count > 0)
             {
                 m_parentContextBuilder.AddParentContexts(m_index, m_segments, segmentPlacements, m_stitchedFrames, m_transforms.MaximumParentContextDepth);
             }

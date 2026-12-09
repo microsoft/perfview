@@ -1111,7 +1111,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         internal long GetStackUserModeTimeStampQPC(EventIndex eventIndex, long eventTimeStampQPC)
         {
-            lazyStackUserModeTimes.FinishRead(preserveStreamPosition: true);
             if (eventsToStackUserModeTimes.BinarySearch(eventIndex, out int index, stackUserModeTimeComparer))
             {
                 return eventsToStackUserModeTimes[index].UserModeTimeStampQPC;
@@ -4177,8 +4176,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     ((IFastSerializable)asyncProfilerCallStacks).ToStream(serializer);
                 }
             });
-            lazyStackUserModeTimes.FinishRead(preserveStreamPosition: true);
-            lazyStackUserModeTimes.Write(serializer, delegate
+            var stackUserModeTimesRegion = new DeferedRegion();
+            stackUserModeTimesRegion.Write(serializer, delegate
             {
                 WriteStackUserModeTimes(serializer, eventsToStackUserModeTimes);
             });
@@ -4364,12 +4363,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     asyncProfilerCallStacks = null;
                 }
             });
-            lazyStackUserModeTimes.Read(deserializer, delegate
+            // Read eagerly: lookups are unsynchronized and share the deserializer with the lazily loaded async index.
+            var stackUserModeTimesRegion = new DeferedRegion();
+            stackUserModeTimesRegion.Read(deserializer, delegate
             {
                 eventsToStackUserModeTimes = ReadStackUserModeTimes(deserializer);
             });
-            // Lookups are unsynchronized and share the deserializer with the lazily loaded async index.
-            lazyStackUserModeTimes.FinishRead(preserveStreamPosition: true);
+            stackUserModeTimesRegion.FinishRead(preserveStreamPosition: true);
         }
         int IFastSerializableVersion.Version
         {
@@ -4436,7 +4436,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         private DeferedRegion lazyEventsToStacks;
         private DeferedRegion lazyEventsToCodeAddresses;
         private DeferedRegion lazyCswitchBlockingEventsToStacks;
-        private DeferedRegion lazyStackUserModeTimes;
         private DeferedRegion lazyAsyncProfilerCallStacks;
         private AsyncProfilerCallStacksIndex asyncProfilerCallStacks;       // Lazily loaded; null if none.
         private readonly object asyncProfilerCallStacksLock = new object();
@@ -4786,7 +4785,6 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         internal void AddStackUserModeTimeStampQPC(EventIndex eventIndex, long userModeTimeStampQPC)
         {
-            lazyStackUserModeTimes.FinishRead(preserveStreamPosition: true);
             int index = eventsToStackUserModeTimes.Count;
             if (IsRealTime)
             {

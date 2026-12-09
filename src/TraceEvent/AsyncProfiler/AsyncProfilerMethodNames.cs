@@ -542,55 +542,29 @@ namespace Microsoft.Diagnostics.Tracing.Computers
         /// </summary>
         private static int FindEnclosingTypeArgumentsEnd(string typeName, int argumentsStart, int ownArity)
         {
-            int argumentCount = 1;
+            // The state machine's own arguments come last, so scan right to left: the split is the ownArity-th
+            // top-level comma. Keep scanning to the opening bracket to reject unbalanced brackets.
+            int split = ownArity == 0 ? typeName.Length - 1 : -1;
+            int separators = 0;
             int depth = 0;
-            for (int i = argumentsStart + 1; i < typeName.Length - 1; i++)
+            for (int i = typeName.Length - 2; i > argumentsStart; i--)
             {
                 char c = typeName[i];
-                if (c == '[')
+                if (c == ']')
                 {
                     depth++;
                 }
-                else if (c == ']' && --depth < 0)
+                else if (c == '[' && --depth < 0)
                 {
                     return -1;
                 }
-                else if (c == ',' && depth == 0)
+                else if (c == ',' && depth == 0 && ++separators == ownArity)
                 {
-                    argumentCount++;
+                    split = i;
                 }
             }
 
-            int enclosingCount = argumentCount - ownArity;
-            if (depth != 0 || enclosingCount <= 0)
-            {
-                return -1;
-            }
-
-            if (ownArity == 0)
-            {
-                return typeName.Length - 1;
-            }
-
-            int separators = 0;
-            for (int i = argumentsStart + 1; i < typeName.Length - 1; i++)
-            {
-                char c = typeName[i];
-                if (c == '[')
-                {
-                    depth++;
-                }
-                else if (c == ']')
-                {
-                    depth--;
-                }
-                else if (c == ',' && depth == 0 && ++separators == enclosingCount)
-                {
-                    return i;
-                }
-            }
-
-            return -1;
+            return depth == 0 ? split : -1;
         }
 
         #endregion

@@ -354,7 +354,6 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 state.ReplacedQpc = long.MaxValue;
             }
 
-            state.ClearNesting();
             MarkReplacedContexts(key, e.TimestampQpc);
         }
 
@@ -696,9 +695,6 @@ namespace Microsoft.Diagnostics.Tracing.Computers
                 _lastCreatedParentDispatcherId = parentDispatcherId;
                 _lastCreationQpc = creationQpc;
             }
-
-            /// <summary>Clears the nesting list after its open call stacks have been handled.</summary>
-            public void ClearNesting() => _nesting.Clear();
 
             #region private
 

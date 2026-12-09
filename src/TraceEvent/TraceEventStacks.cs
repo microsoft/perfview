@@ -253,20 +253,7 @@ namespace Microsoft.Diagnostics.Tracing.Stacks
 
         internal virtual CodeAddressIndex GetGeneratedFrameCodeAddress(StackSourceFrameIndex frameIndex)
         {
-            return TryGetAsyncProfilerCallStackFrameInfo(frameIndex, out AsyncProfilerCallStackSourceFrameInfo asyncProfilerFrame)
-                ? asyncProfilerFrame.CodeAddress
-                : CodeAddressIndex.Invalid;
-        }
-
-        /// <summary>
-        /// Returns async-profiler metadata for a generated async frame. Ordinary sync and pseudo frames return false.
-        /// </summary>
-        internal virtual bool TryGetAsyncProfilerCallStackFrameInfo(
-            StackSourceFrameIndex frameIndex,
-            out AsyncProfilerCallStackSourceFrameInfo frameInfo)
-        {
-            frameInfo = default;
-            return false;
+            return CodeAddressIndex.Invalid;
         }
 
         #region implementation of StackSource
@@ -916,7 +903,9 @@ namespace Microsoft.Diagnostics.Tracing.Stacks
                 return codeAddress;
             }
 
-            return base.GetGeneratedFrameCodeAddress(frameIndex);
+            return TryGetAsyncProfilerCallStackFrameInfo(frameIndex, out AsyncProfilerCallStackSourceFrameInfo asyncProfilerFrame)
+                ? asyncProfilerFrame.CodeAddress
+                : CodeAddressIndex.Invalid;
         }
 
         internal void SetAsyncProfilerCallStackFrameInfo(
@@ -934,8 +923,10 @@ namespace Microsoft.Diagnostics.Tracing.Stacks
             return identityTag;
         }
 
-        /// <inheritdoc />
-        internal override bool TryGetAsyncProfilerCallStackFrameInfo(
+        /// <summary>
+        /// Returns async-profiler metadata for a generated async frame. Ordinary sync and pseudo frames return false.
+        /// </summary>
+        internal bool TryGetAsyncProfilerCallStackFrameInfo(
             StackSourceFrameIndex frameIndex,
             out AsyncProfilerCallStackSourceFrameInfo frameInfo)
         {

@@ -246,7 +246,6 @@ namespace TraceEventTests
             };
             var parentContextBuilder = new AsyncProfilerParentContextBuilder();
 
-            Assert.True(parentContextBuilder.HasParentContextsToAdd(index, new[] { a }));
             parentContextBuilder.AddParentContexts(
                 index,
                 new[] { a },
@@ -301,7 +300,6 @@ namespace TraceEventTests
                     new AsyncProfilerCallStackPlacement(child, leafIndex: 0, rootIndexExclusive: 1),
                 };
 
-                Assert.True(parentContextBuilder.HasParentContextsToAdd(index, new[] { child }));
                 parentContextBuilder.AddParentContexts(
                     index,
                     new[] { child },
@@ -498,7 +496,6 @@ namespace TraceEventTests
 
             for (int pass = 0; pass < 2; pass++)
             {
-                Assert.True(parentContextBuilder.HasParentContextsToAdd(index, new[] { child }));
                 var frames = structural.Frames.ToList();
                 parentContextBuilder.AddParentContexts(
                     index, new[] { child }, structural.SegmentPlacements, frames,

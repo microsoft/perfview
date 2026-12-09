@@ -736,7 +736,6 @@ namespace TraceEventTests
                 var parentContextBuilder = new AsyncProfilerParentContextBuilder();
                 for (int pass = 0; pass < 2; pass++)
                 {
-                    Assert.True(parentContextBuilder.HasParentContextsToAdd(index, new[] { child }));
                     var frames = new List<AsyncProfilerStitchedFrame>
                     {
                         AsyncProfilerStitchedFrame.CreateAsync(child, 0),

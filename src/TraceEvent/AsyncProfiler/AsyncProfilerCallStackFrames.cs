@@ -72,18 +72,13 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             CodeAddressAt(index) != CodeAddressIndex.Invalid || InstructionPointerAt(index) != 0;
 
         internal AsyncProfilerCallStackFrames(
-            AsyncCallstackKind kind, ulong[] instructionPointers, int[] frameStates, ProcessIndex processIndex = 0,
-            CodeAddressIndex[] codeAddresses = null)
+            AsyncCallstackKind kind, ulong[] instructionPointers, int[] frameStates, CodeAddressIndex[] codeAddresses = null)
         {
             Kind = kind;
             _instructionPointers = instructionPointers;
             _frameStates = frameStates;
-            ProcessIndex = processIndex;
             _codeAddresses = codeAddresses;
         }
-
-        /// <summary>The capture process, used only during conversion and not serialized.</summary>
-        internal ProcessIndex ProcessIndex { get; }
 
         /// <summary>True when at least one frame was bound to a code address.</summary>
         internal bool HasCodeAddresses => _codeAddresses != null;

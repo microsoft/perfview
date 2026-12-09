@@ -222,8 +222,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         return false;
                     }
 
-                    payloadLength = buffer[index] | (buffer[index + 1] << 8);
-                    index += 2;
+                    payloadLength = AsyncProfilerBufferReader.ReadUInt16LE(buffer, ref index);
                     return true;
                 default:
                     payloadLength = 0;

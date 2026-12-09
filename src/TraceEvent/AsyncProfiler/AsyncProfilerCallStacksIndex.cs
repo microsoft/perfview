@@ -563,7 +563,7 @@ namespace Microsoft.Diagnostics.Tracing.Computers
             }
 
             var index = (AsyncProfilerCallStackFramesIndex)_internedCallStackFrames.Count;
-            var frames = new AsyncProfilerCallStackFrames(kind, instructionPointers, frameStates, processIndex, codeAddresses);
+            var frames = new AsyncProfilerCallStackFrames(kind, instructionPointers, frameStates, codeAddresses);
 
             _internedCallStackFrames.Add(frames);
             _frameKeyToIndex[key] = index;
