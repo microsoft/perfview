@@ -424,8 +424,9 @@ For each sample, the computer picks the first of these that applies:
 3. The physical stack.
 
 Request grouping (`GroupByStartStopActivity`, `GroupByAspNetRequest`) is
-added on top of whichever stack was chosen. `AWAIT_TIME` samples always
-come from TPL events.
+added on top of whichever stack was chosen. `AWAIT_TIME` samples and the
+extra samples logged at Task events always come from TPL events and are only
+added when `UseTasks` is set.
 
 `AsyncProfilerCallStacksActive` is true after generation if a usable index was
 found. It does not mean every sample was stitched.

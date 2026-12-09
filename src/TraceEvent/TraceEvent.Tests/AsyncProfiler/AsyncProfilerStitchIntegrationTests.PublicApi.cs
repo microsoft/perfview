@@ -298,6 +298,53 @@ namespace TraceEventTests
 #endif
 
         [Fact]
+        public void SampleProfilerThreadTimeComputer_AsyncProfilerWithoutUseTasksDoesNotAddTplSamples()
+        {
+            Frame current = Frame.App("Scenario.CurrentAsync");
+            Frame parent = Frame.App("Scenario.ParentAsync");
+            var scenario = new StitchScenario
+            {
+                Sync = new[] { current, Frame.V2Wrapper(0), Frame.V2InstrumentedDispatch,
+                    Frame.V2Dispatch, Frame.ThreadPoolDispatch, Frame.WorkerThreadStart },
+                Async = new[] { current, parent },
+                ExpectedStitched = new[] { current, parent, Frame.ThreadPoolDispatch, Frame.WorkerThreadStart },
+                ExpectedDiagnostics = new CallStackDiagnosticsExpectation
+                {
+                    SegmentsProcessed = 2,
+                    V2InfrastructureFramesCollapsed = 4,
+                },
+                IncludeTplActivity = true,
+                IncludeEventSourceEvents = false,
+                AllowSupplementalSamples = true,
+                SkipNormalStackAssertion = true,
+                AssertPublicApi = (log, path) =>
+                {
+                    Assert.Equal(GenerateSampleWeights(log, useAsyncProfiler: false),
+                        GenerateSampleWeights(log, useAsyncProfiler: true));
+                },
+            };
+            scenario.AssertProductionStitch();
+        }
+
+        private static List<(double, float)> GenerateSampleWeights(TraceLog log, bool useAsyncProfiler)
+        {
+            var output = new MutableTraceEventStackSource(log);
+            using (var symbols = new Microsoft.Diagnostics.Symbols.SymbolReader(System.IO.TextWriter.Null))
+            {
+                new SampleProfilerThreadTimeComputer(log, symbols)
+                {
+                    UseTasks = false,
+                    UseAsyncProfiler = useAsyncProfiler,
+                    IncludeEventSourceEvents = false,
+                }.GenerateThreadTimeStacks(output);
+            }
+
+            var weights = new List<(double, float)>();
+            output.ForEach(sample => weights.Add((sample.TimeRelativeMSec, sample.Metric)));
+            return weights;
+        }
+
+        [Fact]
         public void PublicBuilder_CompletionObservationsSurviveReusedCallbackSegments()
         {
             Frame current = Frame.App("Scenario.CurrentAsync");

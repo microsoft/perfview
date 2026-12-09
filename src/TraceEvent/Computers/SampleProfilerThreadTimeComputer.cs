@@ -116,6 +116,10 @@ namespace Microsoft.Diagnostics.Tracing
             if (UseTaskActivities)
             {
                 m_activityComputer = new ActivityComputer(eventSource, m_symbolReader);
+            }
+
+            if (UseTasks)
+            {
                 m_activityComputer.AwaitUnblocks += delegate (TraceActivity activity, TraceEvent data)
                 {
                     var sample = m_sample;

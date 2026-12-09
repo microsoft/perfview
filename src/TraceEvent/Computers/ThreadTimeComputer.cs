@@ -203,7 +203,10 @@ namespace Microsoft.Diagnostics.Tracing
                         }
                     };
                 }
+            }
 
+            if (UseTasks)
+            {
                 // We can provide a bit of extra value (and it is useful for debugging) if we immediately log a CPU 
                 // sample when we schedule or start a task.  That we we get the very instant it starts.  
                 var tplProvider = new TplEtwProviderTraceEventParser(eventSource);
