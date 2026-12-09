@@ -29,17 +29,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// </summary>
         IncludeAll = 0xFFFF,
         /// <summary>
-        /// A manifest written for the message compiler (mc.exe).  This changes event, task and opcode names:
-        /// <list type="bullet">
-        /// <item>Tasks and opcodes take the provider's names for them rather than their display text, and so do the
-        /// events named after them (e.g. GCStart becomes GarbageCollectionStart).</item>
-        /// <item>An event without a task, or whose task has no name, is named by its event id (Event_&lt;id&gt;), or by its
-        /// Event Log message id (Message_0x&lt;id&gt;), instead of task_&lt;n&gt;.  Task 0, which a manifest cannot declare,
-        /// is not declared.</item>
-        /// <item>An Event Log event's value is its 32-bit message id.</item>
-        /// <item>A keyword without a name is named keyword_&lt;mask&gt;.</item>
-        /// <item>Names that clash get the value that tells them apart, and symbols are C identifiers.</item>
-        /// </list>
+        /// A manifest written for the message compiler (mc.exe).  Its event, task and opcode names can differ from those
+        /// the other options give.
         /// </summary>
         GenerateValidManifest = unchecked((int)0x80000000),
         /// <summary>
