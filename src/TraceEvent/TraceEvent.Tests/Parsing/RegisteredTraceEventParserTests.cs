@@ -317,6 +317,19 @@ namespace TraceEventTests
         }
 
         /// <summary>
+        /// Test that the provider-name overload with ManifestGenerationOptions.IncludeAll, as PerfView calls it, also
+        /// finds Microsoft-Windows-MSMPEG2VDEC's event 13 past its version gap.
+        /// </summary>
+        [RegisteredProviderFact("Microsoft-Windows-MSMPEG2VDEC")]
+        public void GetManifestForRegisteredProvider_ByNameWithIncludeAllFindsEventsPastAVersionGap()
+        {
+            const string providerName = "Microsoft-Windows-MSMPEG2VDEC";
+            var providerGuid = TraceEventProviders.GetProviderGuidByName(providerName);
+
+            AssertManifestHasEveryVersionsEvents(providerName, providerGuid, byName: true);
+        }
+
+        /// <summary>
         /// Test that without ManifestGenerationOptions.IncludeNonContiguousVersions the manifest has exactly the events
         /// (Id and version) that TdhEnumerateManifestProviderEvents lists, so the Event Log API is not consulted.
         /// Microsoft-Windows-MSMPEG2VDEC's event 13 is past its gap, so it must be absent.
@@ -573,9 +586,10 @@ namespace TraceEventTests
         /// TdhEnumerateManifestProviderEvents does not list, and that the manifest generated with
         /// ManifestGenerationOptions.IncludeNonContiguousVersions has exactly the events (Id and version) that asking
         /// TdhGetAllEventsInformation about every version 0-255 finds. That neither uses the enumeration nor the Event
-        /// Log API, so it is an independent expectation.
+        /// Log API, so it is an independent expectation. If 'byName' is set, the manifest is generated from the
+        /// provider's name with ManifestGenerationOptions.IncludeAll instead of from its GUID.
         /// </summary>
-        private void AssertManifestHasEveryVersionsEvents(string providerName, Guid providerGuid)
+        private void AssertManifestHasEveryVersionsEvents(string providerName, Guid providerGuid, bool byName = false)
         {
             SortedSet<string> expected = GetEveryVersionsEvents(providerGuid, out SortedSet<byte> versions);
             _output.WriteLine($"{providerName}: versions {string.Join(", ", versions)}");
@@ -589,7 +603,9 @@ namespace TraceEventTests
             }
             Assert.True(largestGap > 11, $"{providerName} has no version that follows more than 10 versions with no events, so it does not test the fix");
 
-            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerGuid, ManifestGenerationOptions.IncludeNonContiguousVersions);
+            string manifest = byName
+                ? RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerName, ManifestGenerationOptions.IncludeAll)
+                : RegisteredTraceEventParser.GetManifestForRegisteredProvider(providerGuid, ManifestGenerationOptions.IncludeNonContiguousVersions);
             var doc = new XmlDocument();
             doc.LoadXml(manifest);
             var nsmgr = new XmlNamespaceManager(doc.NameTable);
