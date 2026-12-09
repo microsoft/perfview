@@ -552,12 +552,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                         if (isStruct)
                                         {
                                             // eventman.xsd allows a struct only data members (at least one) and a count but no
-                                            // length.  TDH places the members after the top-level properties, each struct's after
-                                            // the previous one's.  Anything else, such as overlapping members, is malformed.
+                                            // length.  TDH places the members right after the top-level properties, each struct's
+                                            // right after the previous one's.  Anything else, such as overlapping members, is
+                                            // malformed.
                                             int memberStart = propertyInfo->StructStartIndex;
                                             int memberCount = propertyInfo->NumOfStructMembers;
                                             if (inStruct || (propertyInfo->Flags & (PROPERTY_FLAGS.ParamLength | PROPERTY_FLAGS.ParamFixedLength)) != 0 ||
-                                                memberStart < Math.Max(memberEnd, eventInfo->TopLevelPropertyCount) ||
+                                                memberStart != Math.Max(memberEnd, eventInfo->TopLevelPropertyCount) ||
                                                 memberCount == 0 || memberCount > eventInfo->PropertyCount - memberStart)
                                             {
                                                 templateWritten = false;
@@ -577,9 +578,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                             continue;
                                         }
 
-                                        // A struct's OutType slot holds NumOfStructMembers, not an output type.
-                                        string outTypeAttrib = (propertyInfo->Flags & PROPERTY_FLAGS.Struct) == 0 ?
-                                            GetManifestOutTypeName(propertyType, propertyInfo->OutType) : null;
+                                        string outTypeAttrib = GetManifestOutTypeName(propertyType, propertyInfo->OutType);
 
                                         if ((propertyInfo->Flags & PROPERTY_FLAGS.HasCustomSchema) != 0)
                                         {
@@ -607,6 +606,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                             tw.WriteAttributeString("length", lengthAttrib);
                                         }
                                         tw.WriteEndElement();
+                                    }
+
+                                    // Every property after the top-level ones must be a member of some struct.
+                                    if (templateWritten && Math.Max(memberEnd, eventInfo->TopLevelPropertyCount) != eventInfo->PropertyCount)
+                                    {
+                                        templateWritten = false;
                                     }
                                 }
 

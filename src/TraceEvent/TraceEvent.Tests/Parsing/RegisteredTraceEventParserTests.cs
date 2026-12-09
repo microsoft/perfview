@@ -268,6 +268,40 @@ namespace TraceEventTests
                 "data:ClrInstanceID",
                 "struct:Values[Count]{data:RootedNodeAddress,data:GCRootKind,data:GCRootFlag,data:GCRootID}",
             }, fields);
+
+            // Struct members keep their own types and maps.
+            var gcRootKind = (XmlElement)template.SelectSingleNode("e:struct[@name='Values']/e:data[@name='GCRootKind']", nsmgr);
+            Assert.Equal("win:UInt8", gcRootKind.GetAttribute("inType"));
+            Assert.Equal("GCRootKindMap", gcRootKind.GetAttribute("map"));
+            var gcRootFlag = (XmlElement)template.SelectSingleNode("e:struct[@name='Values']/e:data[@name='GCRootFlag']", nsmgr);
+            Assert.Equal("win:UInt32", gcRootFlag.GetAttribute("inType"));
+            Assert.Equal("GCRootFlagsMap", gcRootFlag.GetAttribute("map"));
+        }
+
+        /// <summary>
+        /// Test that a struct member's count can name an earlier member of the same struct. In DotNETRuntime's
+        /// TypeBulkType (event 15), each Values element holds TypeParameterCount followed by that many TypeParameters.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_MemberCountNamesEarlierMember()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-DotNETRuntime");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var eventNode = (XmlElement)xmlDoc.SelectSingleNode("//e:event[@value='15'][@version='0']", nsmgr);
+            Assert.NotNull(eventNode);
+            var values = xmlDoc.SelectSingleNode($"//e:template[@tid='{eventNode.GetAttribute("template")}']/e:struct[@name='Values']", nsmgr);
+            Assert.NotNull(values);
+
+            List<string> members = values.ChildNodes.OfType<XmlElement>().Select(m => m.GetAttribute("name")).ToList();
+            var typeParameters = (XmlElement)values.SelectSingleNode("e:data[@name='TypeParameters']", nsmgr);
+            Assert.NotNull(typeParameters);
+            Assert.Equal("TypeParameterCount", typeParameters.GetAttribute("count"));
+            Assert.True(members.IndexOf("TypeParameterCount") >= 0 && members.IndexOf("TypeParameterCount") < members.IndexOf("TypeParameters"), string.Join(",", members));
         }
 
         /// <summary>
