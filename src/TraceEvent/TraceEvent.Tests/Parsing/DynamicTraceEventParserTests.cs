@@ -484,10 +484,12 @@ namespace TraceEventTests
             Assert.Equal(new[] { "Count" }, template.payloadNames);
         }
 
-        [Fact]
-        public void ParseProviderEvents_BinaryArrayWithCountField_StopsAtTheArray()
+        [Theory]
+        [InlineData("Count")]
+        [InlineData("16")]
+        public void ParseProviderEvents_BinaryArray_StopsAtTheArray(string count)
         {
-            // Count blobs of Len bytes each.  Reading one blob of Len bytes would put After at the wrong offset.
+            // 'count' blobs of Len bytes each.  Reading one blob of Len bytes would put After at the wrong offset.
             string manifest =
                 "<instrumentationManifest xmlns=\"http://schemas.microsoft.com/win/2004/08/events\">" +
                 "  <instrumentation>" +
@@ -500,7 +502,7 @@ namespace TraceEventTests
                 "          <template tid=\"MyEventArgs\">" +
                 "            <data name=\"Count\" inType=\"win:UInt32\" />" +
                 "            <data name=\"Len\" inType=\"win:UInt32\" />" +
-                "            <data name=\"Blobs\" inType=\"win:Binary\" count=\"Count\" length=\"Len\" />" +
+                "            <data name=\"Blobs\" inType=\"win:Binary\" count=\"" + count + "\" length=\"Len\" />" +
                 "            <data name=\"After\" inType=\"win:UInt32\" />" +
                 "          </template>" +
                 "        </templates>" +

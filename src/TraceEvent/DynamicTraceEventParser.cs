@@ -2906,9 +2906,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         // Check to ensure that the length field is the preceding field.
                         int prevFieldIdx = ret.payloadNames.Count - 1;
                         string lengthStr = reader.GetAttribute("length");
-                        // A count held in another field makes this an array of blobs, which is not supported.
+                        // A count other than 1 makes this an array of blobs, which is not supported.
                         string countStr = reader.GetAttribute("count");
-                        if ((countStr == null || int.TryParse(countStr, out _)) &&
+                        if ((countStr == null || countStr == "1") &&
                             lengthStr != null && 0 <= prevFieldIdx &&
                             lengthStr == ret.payloadNames[prevFieldIdx] &&
                                 (ret.payloadFetches[prevFieldIdx].Type == typeof(int) || ret.payloadFetches[prevFieldIdx].Type == typeof(uint)))
