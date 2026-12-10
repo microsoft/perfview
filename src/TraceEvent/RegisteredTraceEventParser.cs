@@ -15,6 +15,26 @@ using System.Xml;
 namespace Microsoft.Diagnostics.Tracing.Parsers
 {
     /// <summary>
+    /// Options for RegisteredTraceEventParser.GetManifestForRegisteredProvider.
+    /// </summary>
+    [Flags]
+    public enum ManifestGenerationOptions
+    {
+        /// <summary>
+        /// The basic manifest, sufficient for most providers.
+        /// </summary>
+        None = 0,
+        /// <summary>
+        /// Also include the provider's Event Log channels, which are read from the Event Log service.
+        /// </summary>
+        IncludeChannels = 1,
+        /// <summary>
+        /// The most complete manifest, which is slower to generate.
+        /// </summary>
+        IncludeAll = 0xFFFF,
+    }
+
+    /// <summary>
     /// RegisteredTraceEventParser uses the standard windows provider database (TDH, what gets registered with wevtutil)
     /// to find the names of events and fields of the events).   
     /// </summary>
@@ -79,13 +99,25 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// </summary>
         public static string GetManifestForRegisteredProvider(string providerName)
         {
+            return GetManifestForRegisteredProvider(providerName, ManifestGenerationOptions.None);
+        }
+        /// <summary>
+        /// Given a provider name that has been registered with the operating system, get
+        /// a string representing the ETW manifest for that provider.    Note that this
+        /// manifest is not as rich as the original source manifest because some information
+        /// is not actually compiled into the binary manifest that is registered with the OS.  
+        /// </summary>
+        /// <param name="providerName">The name of the provider.</param>
+        /// <param name="options">What to include in the manifest beyond what TDH describes.</param>
+        public static string GetManifestForRegisteredProvider(string providerName, ManifestGenerationOptions options)
+        {
             var providerGuid = TraceEventProviders.GetProviderGuidByName(providerName);
             if (providerGuid == Guid.Empty)
             {
                 throw new ApplicationException("Could not find provider with name " + providerName);
             }
 
-            return GetManifestForRegisteredProvider(providerGuid);
+            return GetManifestForRegisteredProvider(providerGuid, options);
         }
         /// <summary>
         /// Given a provider GUID that has been registered with the operating system, get
@@ -94,6 +126,18 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// is not actually compiled into the binary manifest that is registered with the OS.  
         /// </summary>
         public static string GetManifestForRegisteredProvider(Guid providerGuid)
+        {
+            return GetManifestForRegisteredProvider(providerGuid, ManifestGenerationOptions.None);
+        }
+        /// <summary>
+        /// Given a provider GUID that has been registered with the operating system, get
+        /// a string representing the ETW manifest for that provider.    Note that this
+        /// manifest is not as rich as the original source manifest because some information
+        /// is not actually compiled into the binary manifest that is registered with the OS.  
+        /// </summary>
+        /// <param name="providerGuid">The GUID of the provider.</param>
+        /// <param name="options">What to include in the manifest beyond what TDH describes.</param>
+        public static string GetManifestForRegisteredProvider(Guid providerGuid, ManifestGenerationOptions options)
         {
             int buffSize = 84000;       // Still in the small object heap.  
             var buffer = new byte[buffSize]; // Still in the small object heap.
@@ -118,6 +162,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Maps: KEY is the map name, VALUE is the display name for the map attribute
             Dictionary<string, string> enumDisplayNames = new Dictionary<string, string>();
             List<KeyValuePair<string, string>> enumLocalizations = new List<KeyValuePair<string, string>>();
+            // Event messages: KEY is the string ID, VALUE is the message
+            List<KeyValuePair<string, string>> eventLocalizations = new List<KeyValuePair<string, string>>();
+
+            // Event Log channels, keyed by the channel value in the event descriptors (null if not requested or not an
+            // Event Log publisher). Read at the first event, once TDH has shown that the provider has a manifest.
+            SortedDictionary<byte, ChannelInfo> channels = null;
 
             // Track emitted string IDs to prevent duplicates in the stringTable
             HashSet<string> emittedStringIds = new HashSet<string>();
@@ -196,6 +246,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                     // The descriptors are grouped by version, so each of those versions is read once, when the loop reaches it.
                     var versionEventInfos = new Dictionary<EVENT_DESCRIPTOR, IntPtr>();
+                    int versionDataSize = 0;
                     int loadedVersion = -1;
 
                     foreach (var descriptor in descriptors)
@@ -203,10 +254,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         if (descriptor.Version != loadedVersion && classicVersions.Contains(descriptor.Version))
                         {
                             loadedVersion = descriptor.Version;
-                            GetAllEventsInformation(providerGuid, descriptor.Version, ref versionBuffer, ref versionBufferSize, versionEventInfos);
+                            GetAllEventsInformation(providerGuid, descriptor.Version, ref versionBuffer, ref versionBufferSize, versionEventInfos, out versionDataSize);
                         }
 
                         IntPtr versionEventInfo;
+                        int manifestEventInfoSize = 0;
                         if (!versionEventInfos.TryGetValue(descriptor, out versionEventInfo))
                         {
                             for (; ; )
@@ -215,6 +267,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 status = TdhGetManifestEventInformation(eventRecord.EventHeader.ProviderId, descriptor, buffer, ref size);
                                 if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
                                 {
+                                    manifestEventInfoSize = Math.Min(size, buffer.Length);
                                     break;
                                 }
 
@@ -230,6 +283,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         fixed (byte* manifestEventInfoBuff = buffer)
                         {
                             byte* eventInfoBuff = versionEventInfo != IntPtr.Zero ? (byte*)versionEventInfo : manifestEventInfoBuff;
+                            // The bytes TDH returned from this event's TRACE_EVENT_INFO on.
+                            int eventInfoSize = manifestEventInfoSize;
+                            if (versionEventInfo != IntPtr.Zero)
+                            {
+                                long offset = eventInfoBuff - versionBuffer;
+                                eventInfoSize = 0 <= offset && offset <= versionDataSize ? (int)(versionDataSize - offset) : 0;
+                            }
                             var eventInfo = (TRACE_EVENT_INFO*)eventInfoBuff;
                             EVENT_PROPERTY_INFO* propertyInfos = &eventInfo->EventPropertyInfoArray;
 
@@ -242,6 +302,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 else
                                 {
                                     providerName = "provider(" + eventInfo->ProviderGuid.ToString() + ")";
+                                }
+
+                                if ((options & ManifestGenerationOptions.IncludeChannels) != 0)
+                                {
+                                    channels = GetEventLogChannels(providerGuid);
                                 }
                             }
 
@@ -505,6 +570,36 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 }
                             }
 
+                            // Only channels that the Event Log API could describe are declared, so only those can be referenced.
+                            ChannelInfo channel = null;
+                            if (eventInfo->EventDescriptor.Channel != 0 && channels != null)
+                            {
+                                channels.TryGetValue(eventInfo->EventDescriptor.Channel, out channel);
+                            }
+
+                            string messageStringId = null;
+                            string message;
+                            if (TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->EventMessageOffset, eventInfoSize, out message) &&
+                                message != null)
+                            {
+                                // TDH appends a space to most manifest messages, including those that already end in one. That is
+                                // observed, not documented.
+                                if (message.EndsWith(" ", StringComparison.Ordinal))
+                                {
+                                    message = message.Substring(0, message.Length - 1);
+                                }
+
+                                message = ToValidXmlText(message);
+
+                                // Events that share an Id and Version share a symbol, so make the string ID unique.
+                                messageStringId = $"event_{symbolName}";
+                                for (int suffix = 2; !emittedStringIds.Add(messageStringId); suffix++)
+                                {
+                                    messageStringId = $"event_{symbolName}_{suffix}";
+                                }
+                                eventLocalizations.Add(new KeyValuePair<string, string>(messageStringId, message));
+                            }
+
                             // Render event element using XmlWriter
                             var eventSb = new StringBuilder();
                             using (var ew = XmlWriter.Create(eventSb, fragmentSettings))
@@ -514,6 +609,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 ew.WriteAttributeString("symbol", symbolName);
                                 ew.WriteAttributeString("version", eventInfo->EventDescriptor.Version.ToString());
                                 ew.WriteAttributeString("task", taskName);
+                                
+                                if (channel != null)
+                                {
+                                    ew.WriteAttributeString("channel", channel.Id);
+                                }
                                 
                                 if (opcodeId != null)
                                 {
@@ -533,6 +633,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 if (templateName != null)
                                 {
                                     ew.WriteAttributeString("template", templateName);
+                                }
+                                
+                                if (messageStringId != null)
+                                {
+                                    ew.WriteAttributeString("message", $"$(string.{messageStringId})");
                                 }
                                 
                                 ew.WriteEndElement();
@@ -596,6 +701,32 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                 // Collect localized strings
                 List<KeyValuePair<string, string>> localizedStrings = new List<KeyValuePair<string, string>>();
+
+                // Channels
+                if (channels != null && channels.Count > 0)
+                {
+                    writer.WriteStartElement("channels");
+                    foreach (var keyValue in channels)
+                    {
+                        var channel = keyValue.Value;
+                        if (channel.Imported)
+                        {
+                            writer.WriteStartElement("importChannel");
+                            writer.WriteAttributeString("chid", channel.Id);
+                            writer.WriteAttributeString("name", channel.Path);
+                        }
+                        else
+                        {
+                            writer.WriteStartElement("channel");
+                            writer.WriteAttributeString("chid", channel.Id);
+                            writer.WriteAttributeString("name", channel.Path);
+                            writer.WriteAttributeString("type", channel.Type);
+                            writer.WriteAttributeString("value", keyValue.Key.ToString());
+                        }
+                        writer.WriteEndElement();
+                    }
+                    writer.WriteEndElement(); // channels
+                }
 
                 // Keywords
                 if (keywords != null && keywords.Count > 0)
@@ -682,6 +813,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     }
                 }
                 writer.WriteEndElement(); // events
+                localizedStrings.AddRange(eventLocalizations);
 
                 // Templates
                 writer.WriteStartElement("templates");
@@ -726,6 +858,144 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         }
 
         #region private
+        /// <summary>
+        /// Opens the Event Log (wevtapi) metadata of the provider, or returns IntPtr.Zero if the provider is not a
+        /// registered Event Log publisher or wevtapi cannot read it. The caller must EvtClose the handle.
+        /// </summary>
+        private static IntPtr OpenEventLogPublisher(Guid providerGuid)
+        {
+            try
+            {
+                // EvtOpenPublisherMetadata takes the publisher name, which is the name TDH lists for the GUID's
+                // manifest. TDH can also list the GUID under a MOF name (RmClient_RestartManager for
+                // Microsoft-Windows-RestartManager). The provider name in the events' TRACE_EVENT_INFO is not used: for
+                // some providers it is not the publisher name.
+                // TdhEnumerateProviders failures throw, not return; the manifest is then still written, without the
+                // Event Log details.
+                string publisherName;
+                try
+                {
+                    publisherName = TraceEventProviders.GetManifestProviderName(providerGuid);
+                }
+                catch (Exception)
+                {
+                    publisherName = null;
+                }
+
+                IntPtr publisherMetadata = OpenEventLogPublisher(publisherName, providerGuid);
+                if (publisherMetadata != IntPtr.Zero)
+                {
+                    return publisherMetadata;
+                }
+
+                // The name was looked up when this process first enumerated the providers, so the provider may have
+                // been registered, or registered under another name, since. Nothing is cached, so each such call
+                // enumerates every provider again.
+                string currentName;
+                try
+                {
+                    currentName = TraceEventProviders.GetCurrentManifestProviderName(providerGuid);
+                }
+                catch (Exception)
+                {
+                    return IntPtr.Zero;
+                }
+
+                if (string.Equals(currentName, publisherName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return IntPtr.Zero;
+                }
+
+                return OpenEventLogPublisher(currentName, providerGuid);
+            }
+            catch (DllNotFoundException)
+            {
+                return IntPtr.Zero;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return IntPtr.Zero;
+            }
+        }
+
+        // Opens the Event Log publisher 'publisherName' if its GUID is 'providerGuid', or returns IntPtr.Zero.
+        private static IntPtr OpenEventLogPublisher(string publisherName, Guid providerGuid)
+        {
+            if (publisherName == null)
+            {
+                return IntPtr.Zero;
+            }
+
+            IntPtr publisherMetadata = EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
+            if (publisherMetadata != IntPtr.Zero && GetPublisherGuid(publisherMetadata) != providerGuid)
+            {
+                // The publisher is another provider's, or its GUID cannot be read.
+                EvtClose(publisherMetadata);
+                return IntPtr.Zero;
+            }
+
+            return publisherMetadata;
+        }
+
+        // The GUID of a publisher metadata handle, or Guid.Empty if it cannot be read.
+        private static Guid GetPublisherGuid(IntPtr publisherMetadata)
+        {
+            const int BufferSize = EvtVariantSize + 16;
+            byte* buffer = stackalloc byte[BufferSize];
+            int used;
+            if (!EvtGetPublisherMetadataProperty(publisherMetadata, PublisherMetadataPublisherGuid, 0, BufferSize, buffer, out used) ||
+                GetVariantType(buffer, used) != EvtVarTypeGuid)
+            {
+                return Guid.Empty;
+            }
+
+            // The value is a pointer to the GUID, which wevtapi writes after the variant.
+            byte* guid = *(byte**)buffer;
+            if (guid < buffer + EvtVariantSize || guid > buffer + used - sizeof(Guid))
+            {
+                return Guid.Empty;
+            }
+
+            return *(Guid*)guid;
+        }
+
+        // The EVT_VARIANT_TYPE of the EVT_VARIANT at the start of 'buffer', of which wevtapi wrote 'used' bytes, or -1
+        // if it did not write a whole EVT_VARIANT.
+        private static int GetVariantType(byte* buffer, int used)
+        {
+            return used >= EvtVariantSize ? *(int*)(buffer + EvtVariantTypeOffset) : -1;
+        }
+
+        // The EvtVarTypeString value of the EVT_VARIANT at the start of 'buffer', of which wevtapi wrote 'used' bytes,
+        // or null if it is not a string, or not a non-empty null-terminated string within those bytes.
+        private static string ReadVariantString(byte* buffer, int used)
+        {
+            if (GetVariantType(buffer, used) != EvtVarTypeString)
+            {
+                return null;
+            }
+
+            // The value is a pointer to the string, which wevtapi writes after the variant.
+            byte* start = *(byte**)buffer;
+            byte* end = buffer + used;
+            if (start < buffer + EvtVariantSize || start >= end)
+            {
+                return null;
+            }
+
+            char* chars = (char*)start;
+            long maxLength = (end - start) / sizeof(char);
+            for (int length = 0; length < maxLength; length++)
+            {
+                if (chars[length] == '\0')
+                {
+                    return length == 0 ? null : new string(chars, 0, length);
+                }
+            }
+
+            return null;
+        }
+
         // Borrowed from Core CLR System.Globalization.CultureInfo
         private static string IetfLanguageTag(CultureInfo culture)
         {
@@ -746,18 +1016,19 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// frees, allocating or growing it as needed. 'eventInfos' is refilled with each event's TRACE_EVENT_INFO,
         /// keyed by descriptor; the infos point into 'buffer' and are valid until the next call. If the call fails,
         /// or tdh.dll on this OS does not export it, 'eventInfos' is left empty and the caller falls back to
-        /// TdhGetManifestEventInformation.
+        /// TdhGetManifestEventInformation. 'dataSize' is the number of bytes TDH wrote to 'buffer' (0 if it failed).
         /// </summary>
-        private static void GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos)
+        private static void GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos, out int dataSize)
         {
             eventInfos.Clear();
+            dataSize = 0;
 
             // Only the provider and version are used to select the events.
             TraceEventNativeMethods.EVENT_RECORD eventRecord = new TraceEventNativeMethods.EVENT_RECORD();
             eventRecord.EventHeader.ProviderId = providerGuid;
             eventRecord.EventHeader.Version = version;
 
-            int count, status;
+            int count, status, size;
             try
             {
                 for (; ; )
@@ -767,7 +1038,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         buffer = (byte*)Marshal.AllocHGlobal(bufferSize);
                     }
 
-                    int size = bufferSize;
+                    size = bufferSize;
                     // pIndex is the position of the event whose Id matches the record's, not an offset to the first.
                     status = TdhGetAllEventsInformation(&eventRecord, IntPtr.Zero, out _, out count, buffer, ref size);
                     if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
@@ -791,12 +1062,204 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 return;
             }
 
+            dataSize = Math.Min(size, bufferSize);
+
             // The buffer starts with 'count' TRACE_EVENT_INFO pointers into itself.
             var versionEventInfos = (TRACE_EVENT_INFO**)buffer;
             for (int i = 0; i < count; i++)
             {
                 eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
             }
+        }
+
+        /// <summary>
+        /// Returns 's' with each character that XML 1.0 does not allow (such as U+000B, a lone surrogate or U+FFFE)
+        /// replaced by U+FFFD. XmlWriter throws on them, and XML has no way to escape them.
+        /// </summary>
+        internal static string ToValidXmlText(string s)
+        {
+            StringBuilder sb = null;
+            for (int i = 0; i < s.Length; i++)
+            {
+                if (XmlConvert.IsXmlChar(s[i]))
+                {
+                    sb?.Append(s[i]);
+                }
+                else if (i + 1 < s.Length && XmlConvert.IsXmlSurrogatePair(s[i + 1], s[i]))
+                {
+                    sb?.Append(s, i, 2);
+                    i++;
+                }
+                else
+                {
+                    if (sb == null)
+                    {
+                        sb = new StringBuilder(s.Length);
+                        sb.Append(s, 0, i);
+                    }
+                    sb.Append('\uFFFD');
+                }
+            }
+
+            return sb?.ToString() ?? s;
+        }
+
+        /// <summary>
+        /// The Event Log channels that the provider's manifest declares or imports, keyed by the channel value in its
+        /// event descriptors, or null if the provider is not a registered Event Log publisher or wevtapi cannot read it.
+        /// </summary>
+        /// <remarks>
+        /// TDH reports a channel's name from the provider's binary, not its type or whether it is imported, which a
+        /// manifest needs to declare it. The channels are read from the publisher's Event Log registration instead,
+        /// which is what the Event Log routes events by, and which can differ from the binary.
+        /// </remarks>
+        private static SortedDictionary<byte, ChannelInfo> GetEventLogChannels(Guid providerGuid)
+        {
+            IntPtr publisherMetadata = OpenEventLogPublisher(providerGuid);
+            if (publisherMetadata == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            IntPtr channelReferences = IntPtr.Zero;
+            try
+            {
+                // Big enough for an EVT_VARIANT followed by the longest channel path (255 characters).
+                const int VariantBufferSize = 1024;
+                byte* variant = stackalloc byte[VariantBufferSize];
+                int used;
+                if (!EvtGetPublisherMetadataProperty(publisherMetadata, PublisherMetadataChannelReferences, 0, VariantBufferSize, variant, out used) ||
+                    GetVariantType(variant, used) != EvtVarTypeEvtHandle)
+                {
+                    return null;
+                }
+
+                channelReferences = *(IntPtr*)variant;
+                int count;
+                if (!EvtGetObjectArraySize(channelReferences, out count))
+                {
+                    return null;
+                }
+
+                var channels = new SortedDictionary<byte, ChannelInfo>();
+                var channelIds = new HashSet<string>();
+                for (int i = 0; i < count; i++)
+                {
+                    uint value, flags;
+                    string path = null;
+                    if (!EvtGetObjectArrayProperty(channelReferences, PublisherMetadataChannelReferencePath, i, 0, VariantBufferSize, variant, out used) ||
+                        (path = ReadVariantString(variant, used)) == null ||
+                        !TryGetChannelReferenceUInt32(channelReferences, PublisherMetadataChannelReferenceID, i, out value) ||
+                        !TryGetChannelReferenceUInt32(channelReferences, PublisherMetadataChannelReferenceFlags, i, out flags))
+                    {
+                        continue;
+                    }
+
+                    // An event descriptor's channel is a byte, so no event can refer to a larger value. The manifest
+                    // compiler gives each channel its own value; keep the first if a registration does not.
+                    if (value > byte.MaxValue || channels.ContainsKey((byte)value))
+                    {
+                        continue;
+                    }
+
+                    var channel = new ChannelInfo();
+                    channel.Path = ToValidXmlText(path);
+                    if ((flags & EvtChannelReferenceImported) == 0)
+                    {
+                        // A declared channel must have a type.
+                        channel.Type = GetChannelType(path);
+                        if (channel.Type == null)
+                        {
+                            continue;
+                        }
+                    }
+
+                    // Paths that differ only in non-word characters would share an id, so make it unique.
+                    string id = Regex.Replace(channel.Path, @"[^\w]", "_");
+                    channel.Id = id;
+                    for (int suffix = 2; !channelIds.Add(channel.Id); suffix++)
+                    {
+                        channel.Id = id + "_" + suffix;
+                    }
+
+                    channels[(byte)value] = channel;
+                }
+
+                return channels;
+            }
+            finally
+            {
+                if (channelReferences != IntPtr.Zero)
+                {
+                    EvtClose(channelReferences);
+                }
+                EvtClose(publisherMetadata);
+            }
+        }
+
+        // Reads an EvtVarTypeUInt32 property of the 'index'th channel reference.
+        private static bool TryGetChannelReferenceUInt32(IntPtr channelReferences, int propertyId, int index, out uint value)
+        {
+            byte* variant = stackalloc byte[EvtVariantSize];
+            int used;
+            value = 0;
+            if (!EvtGetObjectArrayProperty(channelReferences, propertyId, index, 0, EvtVariantSize, variant, out used) ||
+                GetVariantType(variant, used) != EvtVarTypeUInt32)
+            {
+                return false;
+            }
+
+            value = *(uint*)variant;
+            return true;
+        }
+
+        // The manifest name of a channel's type (EVT_CHANNEL_TYPE), or null if wevtapi cannot read its configuration.
+        private static string GetChannelType(string channelPath)
+        {
+            IntPtr channelConfig = EvtOpenChannelConfig(IntPtr.Zero, channelPath, 0);
+            if (channelConfig == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            try
+            {
+                byte* variant = stackalloc byte[EvtVariantSize];
+                int used;
+                if (!EvtGetChannelConfigProperty(channelConfig, ChannelConfigType, 0, EvtVariantSize, variant, out used) ||
+                    GetVariantType(variant, used) != EvtVarTypeUInt32)
+                {
+                    return null;
+                }
+
+                switch (*(uint*)variant)
+                {
+                    case 0: return "Admin";
+                    case 1: return "Operational";
+                    case 2: return "Analytic";
+                    case 3: return "Debug";
+                    default: return null;
+                }
+            }
+            finally
+            {
+                EvtClose(channelConfig);
+            }
+        }
+
+        /// <summary>
+        /// An Event Log channel that a provider writes to, as the Event Log API (wevtapi) reports it.
+        /// </summary>
+        private class ChannelInfo
+        {
+            // The chid that events use to refer to the channel.
+            public string Id;
+            // e.g. Microsoft-Windows-TaskScheduler/Operational, or System for an imported channel.
+            public string Path;
+            // Admin, Operational, Analytic or Debug; null for an imported channel.
+            public string Type;
+            // An imported channel (such as System) is declared by another manifest.
+            public bool Imported { get { return Type == null; } }
         }
 
         private static string MakeLegalIdentifier(string name)
@@ -1456,7 +1919,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Reads a null-terminated Unicode string starting at 'offset' in 'buffer', refusing to read past
             // 'bufferLength'.  An offset of 0 means the string is absent (returns true with a null value); any
             // other offset that is out of range or lacks a terminator within the buffer returns false.
-            private static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
+            internal static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
             {
                 value = null;
                 if (offset == 0)
@@ -1742,6 +2205,50 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
         // win:EventlogClassic in winmeta.xml: events that keep their Event Log (ReportEvent) message ids.
         private const ulong WINEVENT_KEYWORD_EVENTLOG_CLASSIC = 0x80000000000000;
+
+        // EVT_PUBLISHER_METADATA_PROPERTY_ID (winevt.h)
+        private const int PublisherMetadataPublisherGuid = 0;
+        private const int PublisherMetadataChannelReferences = 6;
+        private const int PublisherMetadataChannelReferencePath = 7;
+        private const int PublisherMetadataChannelReferenceID = 9;
+        private const int PublisherMetadataChannelReferenceFlags = 10;
+
+        // EVT_CHANNEL_REFERENCE_FLAGS (winevt.h)
+        private const uint EvtChannelReferenceImported = 1;
+
+        // EVT_CHANNEL_CONFIG_PROPERTY_ID (winevt.h)
+        private const int ChannelConfigType = 2;
+
+        // EVT_VARIANT (winevt.h): an 8-byte value (or a pointer to it), then DWORD Count, then DWORD Type.
+        private const int EvtVariantSize = 16;
+        private const int EvtVariantTypeOffset = 12;
+
+        // EVT_VARIANT_TYPE (winevt.h)
+        private const int EvtVarTypeString = 1;
+        private const int EvtVarTypeUInt32 = 8;
+        private const int EvtVarTypeGuid = 15;
+        private const int EvtVarTypeEvtHandle = 32;
+
+        [DllImport("wevtapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr EvtOpenPublisherMetadata(IntPtr session, string publisherId, string logFilePath, int locale, int flags);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetPublisherMetadataProperty(IntPtr publisherMetadata, int propertyId, int flags, int bufferSize, byte* buffer, out int bufferUsed);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetObjectArraySize(IntPtr objectArray, out int objectArraySize);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetObjectArrayProperty(IntPtr objectArray, int propertyId, int arrayIndex, int flags, int bufferSize, byte* buffer, out int bufferUsed);
+
+        [DllImport("wevtapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr EvtOpenChannelConfig(IntPtr session, string channelPath, int flags);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetChannelConfigProperty(IntPtr channelConfig, int propertyId, int flags, int bufferSize, byte* buffer, out int bufferUsed);
+
+        [DllImport("wevtapi.dll")]
+        private static extern bool EvtClose(IntPtr handle);
         #endregion
     }
 

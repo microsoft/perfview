@@ -1663,6 +1663,74 @@ namespace Microsoft.Diagnostics.Tracing.Session
         }
 
         /// <summary>
+        /// Enumerates the providers registered on the system now. Fills 'providersByName' (if not null) with every
+        /// provider's names and GUIDs, and 'manifestProviderNames' with the name each provider registered with a
+        /// manifest is registered under with it.
+        /// </summary>
+        internal static void EnumerateProviders(SortedDictionary<string, Guid> providersByName, Dictionary<Guid, string> manifestProviderNames)
+        {
+            int buffSize = 0;
+            byte[] buffer = null;
+            int hr;
+
+            // Retry loop to handle the case where the buffer size changes between calls
+            // This can happen if providers are registered/unregistered between the two calls
+            for (; ; )
+            {
+                if (buffSize > 0)
+                {
+                    buffer = new byte[buffSize];
+                }
+
+                fixed (byte* bufferPtr = buffer)
+                {
+                    var providersDesc = (TraceEventNativeMethods.PROVIDER_ENUMERATION_INFO*)bufferPtr;
+
+                    hr = TraceEventNativeMethods.TdhEnumerateProviders(providersDesc, ref buffSize);
+                    if (hr == 0)
+                    {
+                        // The bytes TDH returned; the provider array and names must lie within them.
+                        int length = Math.Min(buffSize, buffer?.Length ?? 0);
+                        if (providersDesc != null && length >= sizeof(TraceEventNativeMethods.PROVIDER_ENUMERATION_INFO))
+                        {
+                            var providers = (TraceEventNativeMethods.TRACE_PROVIDER_INFO*)&providersDesc[1];
+                            int count = Math.Min(providersDesc->NumberOfProviders,
+                                (length - sizeof(TraceEventNativeMethods.PROVIDER_ENUMERATION_INFO)) / sizeof(TraceEventNativeMethods.TRACE_PROVIDER_INFO));
+                            for (int i = 0; i < count; i++)
+                            {
+                                string name;
+                                if (!RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(bufferPtr, providers[i].ProviderNameOffset, length, out name) || name == null)
+                                {
+                                    continue;
+                                }
+
+                                if (providersByName != null)
+                                {
+                                    providersByName[name] = providers[i].ProviderGuid;
+                                }
+
+                                // A provider can be listed once per schema source, under different names (e.g.
+                                // the MOF provider RmClient_RestartManager is Microsoft-Windows-RestartManager).
+                                // SchemaSource 0 (DecodingSourceXMLFile) is a manifest.
+                                if (providers[i].SchemaSource == 0 && !manifestProviderNames.ContainsKey(providers[i].ProviderGuid))
+                                {
+                                    manifestProviderNames[providers[i].ProviderGuid] = name;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                // Error 122 means buffer not big enough. For that error we retry, everything else simply fail.
+                if (hr != 122)
+                {
+                    throw new Exception("Failed to enumerate trace providers. TdhEnumerateProviders failed HR = " + hr);
+                }
+            }
+        }
+
+        /// <summary>
         /// Returns a sorted dictionary of  names and Guids for every provider registered on the system.
         /// </summary>
         internal static SortedDictionary<string, Guid> ProviderNameToGuid
@@ -1676,45 +1744,10 @@ namespace Microsoft.Diagnostics.Tracing.Session
                         if (s_providersByName == null)
                         {
                             SortedDictionary<string, Guid> providersByName = new SortedDictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
-                            int buffSize = 0;
-                            byte[] buffer = null;
-                            int hr;
+                            var manifestProviderNames = new Dictionary<Guid, string>();
+                            EnumerateProviders(providersByName, manifestProviderNames);
 
-                            // Retry loop to handle the case where the buffer size changes between calls
-                            // This can happen if providers are registered/unregistered between the two calls
-                            for (; ; )
-                            {
-                                if (buffSize > 0)
-                                {
-                                    buffer = new byte[buffSize];
-                                }
-
-                                fixed (byte* bufferPtr = buffer)
-                                {
-                                    var providersDesc = (TraceEventNativeMethods.PROVIDER_ENUMERATION_INFO*)bufferPtr;
-
-                                    hr = TraceEventNativeMethods.TdhEnumerateProviders(providersDesc, ref buffSize);
-                                    if (hr == 0)
-                                    {
-                                        if (providersDesc != null)
-                                        {
-                                            var providers = (TraceEventNativeMethods.TRACE_PROVIDER_INFO*)&providersDesc[1];
-                                            for (int i = 0; i < providersDesc->NumberOfProviders; i++)
-                                            {
-                                                var name = new string((char*)&bufferPtr[providers[i].ProviderNameOffset]);
-                                                providersByName[name] = providers[i].ProviderGuid;
-                                            }
-                                        }
-                                        break;
-                                    }
-                                }
-
-                                // Error 122 means buffer not big enough. For that error we retry, everything else simply fail.
-                                if (hr != 122)
-                                {
-                                    throw new Exception("Failed to enumerate trace providers. TdhEnumerateProviders failed HR = " + hr);
-                                }
-                            }
+                            s_manifestProviderNames = manifestProviderNames;
 
                             // Always assign providersByName to avoid NullReferenceException on subsequent lookups
                             s_providersByName = providersByName;
@@ -1746,6 +1779,28 @@ namespace Microsoft.Diagnostics.Tracing.Session
                     }
                 }
                 return s_providerNames;
+            }
+        }
+
+        /// <summary>
+        /// For every provider registered on the system with a manifest, the name it is registered under with the
+        /// manifest.
+        /// </summary>
+        internal static Dictionary<Guid, string> ManifestProviderNames
+        {
+            get
+            {
+                var manifestProviderNames = s_manifestProviderNames;
+                if (manifestProviderNames == null)
+                {
+                    // Built along with ProviderNameToGuid, under the same lock, so read it under the lock too.
+                    lock (s_lock)
+                    {
+                        _ = ProviderNameToGuid;
+                        manifestProviderNames = s_manifestProviderNames;
+                    }
+                }
+                return manifestProviderNames;
             }
         }
 
@@ -1800,6 +1855,8 @@ namespace Microsoft.Diagnostics.Tracing.Session
         private static object s_lock = new object();
         private static SortedDictionary<string, Guid> s_providersByName;
         private static Dictionary<Guid, string> s_providerNames;
+        // Filled in with s_providersByName.
+        private static Dictionary<Guid, string> s_manifestProviderNames;
 
         private static int FindFreeSessionKeyword(Guid providerGuid)
         {
@@ -2988,6 +3045,33 @@ namespace Microsoft.Diagnostics.Tracing.Session
             }
 
             return ret;
+        }
+
+        /// <summary>
+        /// Finds the name 'providerGuid' is registered under with a manifest, or returns null if it is not registered
+        /// with a manifest.
+        /// This can differ from GetProviderName(Guid): Microsoft-Windows-RestartManager's manifest shares its GUID with
+        /// the MOF provider RmClient_RestartManager, which GetProviderName(Guid) may return. It sees the providers that
+        /// were registered when they were first enumerated in this process.
+        /// </summary>
+        internal static string GetManifestProviderName(Guid providerGuid)
+        {
+            string name;
+            TraceEventSession.ManifestProviderNames.TryGetValue(providerGuid, out name);
+            return name;
+        }
+
+        /// <summary>
+        /// Like GetManifestProviderName, but enumerates the providers registered now, without changing the providers
+        /// the other lookups here see.
+        /// </summary>
+        internal static string GetCurrentManifestProviderName(Guid providerGuid)
+        {
+            var manifestProviderNames = new Dictionary<Guid, string>();
+            TraceEventSession.EnumerateProviders(null, manifestProviderNames);
+            string name;
+            manifestProviderNames.TryGetValue(providerGuid, out name);
+            return name;
         }
 
         /// <summary>
