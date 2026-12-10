@@ -143,6 +143,19 @@ namespace TraceParserGen.Tests
 
         #endregion
 
+        #region Binary field tests
+
+        [Fact]
+        public void BinaryWithCountAndLengthField_ReadsTheLengthField()
+        {
+            // A binary's size is its length; a count alongside it must not replace the length GetByteArrayAt needs.
+            string content = GenerateParserFromManifest("BinaryCountAndLength.manifest.xml");
+
+            Assert.Contains("public byte[] Blob { get { return GetByteArrayAt(4, Len); } }", content);
+        }
+
+        #endregion
+
         #region Multi-type manifest tests
 
         [Fact]

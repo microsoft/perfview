@@ -238,6 +238,105 @@ namespace TraceEventTests
         }
 
         /// <summary>
+        /// Test that a struct property is written as a struct element holding its members. DotNETRuntime's
+        /// GCBulkRootEdge (event 16) ends in an array of structs whose members include maps.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_WritesStructMembers()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-DotNETRuntime");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var eventNode = (XmlElement)xmlDoc.SelectSingleNode("//e:event[@value='16'][@version='0']", nsmgr);
+            Assert.NotNull(eventNode);
+            var template = xmlDoc.SelectSingleNode($"//e:template[@tid='{eventNode.GetAttribute("template")}']", nsmgr);
+            Assert.NotNull(template);
+
+            // Each top-level element as data:Name or struct:Name[count]{members}.
+            List<string> fields = template.ChildNodes.OfType<XmlElement>().Select(e => e.LocalName == "struct"
+                ? "struct:" + e.GetAttribute("name") + "[" + e.GetAttribute("count") + "]{" + string.Join(",", e.ChildNodes.OfType<XmlElement>().Select(m => m.LocalName + ":" + m.GetAttribute("name"))) + "}"
+                : "data:" + e.GetAttribute("name")).ToList();
+            _output.WriteLine(string.Join(" ", fields));
+            Assert.Equal(new[]
+            {
+                "data:Index",
+                "data:Count",
+                "data:ClrInstanceID",
+                "struct:Values[Count]{data:RootedNodeAddress,data:GCRootKind,data:GCRootFlag,data:GCRootID}",
+            }, fields);
+
+            // Struct members keep their own types and maps.
+            var gcRootKind = (XmlElement)template.SelectSingleNode("e:struct[@name='Values']/e:data[@name='GCRootKind']", nsmgr);
+            Assert.Equal("win:UInt8", gcRootKind.GetAttribute("inType"));
+            Assert.Equal("GCRootKindMap", gcRootKind.GetAttribute("map"));
+            var gcRootFlag = (XmlElement)template.SelectSingleNode("e:struct[@name='Values']/e:data[@name='GCRootFlag']", nsmgr);
+            Assert.Equal("win:UInt32", gcRootFlag.GetAttribute("inType"));
+            Assert.Equal("GCRootFlagsMap", gcRootFlag.GetAttribute("map"));
+        }
+
+        /// <summary>
+        /// Test that a struct member's count can name an earlier member of the same struct. In DotNETRuntime's
+        /// TypeBulkType (event 15), each Values element holds TypeParameterCount followed by that many TypeParameters.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_MemberCountNamesEarlierMember()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-DotNETRuntime");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var eventNode = (XmlElement)xmlDoc.SelectSingleNode("//e:event[@value='15'][@version='0']", nsmgr);
+            Assert.NotNull(eventNode);
+            var values = xmlDoc.SelectSingleNode($"//e:template[@tid='{eventNode.GetAttribute("template")}']/e:struct[@name='Values']", nsmgr);
+            Assert.NotNull(values);
+
+            List<string> members = values.ChildNodes.OfType<XmlElement>().Select(m => m.GetAttribute("name")).ToList();
+            var typeParameters = (XmlElement)values.SelectSingleNode("e:data[@name='TypeParameters']", nsmgr);
+            Assert.NotNull(typeParameters);
+            Assert.Equal("TypeParameterCount", typeParameters.GetAttribute("count"));
+            Assert.True(members.IndexOf("TypeParameterCount") >= 0 && members.IndexOf("TypeParameterCount") < members.IndexOf("TypeParameters"), string.Join(",", members));
+        }
+
+        /// <summary>
+        /// Test that sibling structs each hold only their own members, and that the field after them stays at template
+        /// level. Kernel-Processor-Power's BiosPStatesRundown (event 43) has the structs PctControl and PctStatus followed
+        /// by StateCount.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_SiblingStructsKeepTheirOwnMembers()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-Kernel-Processor-Power");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var eventNode = (XmlElement)xmlDoc.SelectSingleNode("//e:event[@value='43'][@version='0']", nsmgr);
+            Assert.NotNull(eventNode);
+            var template = xmlDoc.SelectSingleNode($"//e:template[@tid='{eventNode.GetAttribute("template")}']", nsmgr);
+            Assert.NotNull(template);
+
+            // Each top-level element as data:Name or struct:Name{members}.
+            List<string> fields = template.ChildNodes.OfType<XmlElement>().Select(e => e.LocalName == "struct"
+                ? "struct:" + e.GetAttribute("name") + "{" + string.Join(",", e.ChildNodes.OfType<XmlElement>().Select(m => m.GetAttribute("name"))) + "}"
+                : "data:" + e.GetAttribute("name")).ToList();
+            _output.WriteLine(string.Join(" ", fields));
+
+            int pctControl = fields.IndexOf("struct:PctControl{AddressSpaceId,BitWidth,BitOffset,AccessSize,Address}");
+            Assert.True(pctControl >= 0 && pctControl + 2 < fields.Count, string.Join(" ", fields));
+            Assert.Equal("struct:PctStatus{AddressSpaceId,BitWidth,BitOffset,AccessSize,Address}", fields[pctControl + 1]);
+            Assert.Equal("data:StateCount", fields[pctControl + 2]);
+        }
+
+        /// <summary>
         /// Test that events sharing an Id and Version keep their own fields. Kerberos event 13 is two Event Log
         /// message ids, 0x0000000D and 0x8000000D, that differ only in the severity bits.
         /// </summary>
@@ -364,6 +463,61 @@ namespace TraceEventTests
             }
         }
 
+        /// <summary>
+        /// Test that ValidateEventInfo, which GetManifestForRegisteredProvider uses to skip malformed events, accepts a
+        /// TRACE_EVENT_INFO that fits and rejects one whose header or property array does not fit, or whose counts are invalid.
+        /// </summary>
+        [Fact]
+        public unsafe void ValidateEventInfo_RejectsHeaderOrPropertiesOutsideBuffer()
+        {
+            byte[] buffer = CreateSinglePropertyEventInfoBuffer();
+            fixed (byte* eventInfoBuffer = buffer)
+            {
+                var eventInfo = (RegisteredTraceEventParser.TRACE_EVENT_INFO*)eventInfoBuffer;
+                Assert.True(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, buffer.Length));
+
+                // The header does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, EventInfoPropertyArrayOffset - 1));
+
+                // The property array does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, EventInfoPropertyArrayOffset + EventPropertyInfoSize - 1));
+
+                // More top-level properties than properties.
+                eventInfo->TopLevelPropertyCount = 2;
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, buffer.Length));
+
+                // A negative property count.
+                eventInfo->TopLevelPropertyCount = 0;
+                eventInfo->PropertyCount = -1;
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, buffer.Length));
+            }
+        }
+
+        /// <summary>
+        /// Test that ValidateMapInfo, which GetManifestForRegisteredProvider uses to skip malformed maps, accepts an
+        /// EVENT_MAP_INFO that fits and rejects one whose header or entry array does not fit, or whose entry count is negative.
+        /// </summary>
+        [Fact]
+        public unsafe void ValidateMapInfo_RejectsHeaderOrEntriesOutsideBuffer()
+        {
+            byte[] buffer = CreateMapInfoBuffer();
+            fixed (byte* eventMapBuffer = buffer)
+            {
+                var eventMap = (RegisteredTraceEventParser.EVENT_MAP_INFO*)eventMapBuffer;
+                Assert.True(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, buffer.Length));
+
+                // The header does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, EventMapInfoEntryArrayOffset - 1));
+
+                // The entry array does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, EventMapInfoEntryArrayOffset + EventMapEntrySize - 1));
+
+                // A negative entry count.
+                eventMap->EntryCount = -1;
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, buffer.Length));
+            }
+        }
+
         [Fact]
         public unsafe void EmbeddedTdhMetadataParser_ValidatesStructRecursionDepth()
         {
@@ -413,6 +567,32 @@ namespace TraceEventTests
 
                 Assert.NotNull(template);
                 Assert.Equal(new[] { "Outer" }, template.PayloadNames);
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public unsafe void EmbeddedTdhMetadataParser_ReadsMapNameOnlyWithoutCustomSchema(bool hasCustomSchema)
+        {
+            // A custom schema property keeps CustomSchemaOffset where other properties keep MapNameOffset.  Point that
+            // slot at a valid string so that reading it as a map name would succeed.
+            byte[] buffer = CreateSinglePropertyEventInfoBuffer();
+            fixed (byte* eventInfoBuffer = buffer)
+            {
+                var eventInfo = (RegisteredTraceEventParser.TRACE_EVENT_INFO*)eventInfoBuffer;
+                RegisteredTraceEventParser.EVENT_PROPERTY_INFO* propertyInfo = &eventInfo->EventPropertyInfoArray;
+                propertyInfo->MapNameOffset = eventInfo->TaskNameOffset;
+                if (hasCustomSchema)
+                {
+                    propertyInfo->Flags = RegisteredTraceEventParser.PROPERTY_FLAGS.HasCustomSchema;
+                }
+
+                DynamicTraceEventData template = new RegisteredTraceEventParser.TdhEventParser(
+                    eventInfoBuffer, buffer.Length, null, null).ParseEventMetaData();
+
+                Assert.NotNull(template);
+                Assert.Equal(!hasCustomSchema, template.payloadFetches[0].LazyMap != null);
             }
         }
 

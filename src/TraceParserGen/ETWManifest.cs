@@ -557,7 +557,13 @@ namespace ETWManifest
                                 string inTypeStr = reader.GetAttribute("inType");
                                 var mapId = reader.GetAttribute("map");
                                 var countField = reader.GetAttribute("count");
-                                countField = countField ?? reader.GetAttribute("length");
+                                var lengthField = reader.GetAttribute("length");
+                                // A binary's size is its length, so a field holding the length takes precedence over a count.
+                                if (inTypeStr == "win:Binary" && lengthField != null && !int.TryParse(lengthField, out _))
+                                {
+                                    countField = lengthField;
+                                }
+                                countField = countField ?? lengthField;
                                 template.Add(new Field(name, inTypeStr, mapId, countField));
                             }
                             break;

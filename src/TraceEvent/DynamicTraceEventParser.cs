@@ -2861,6 +2861,18 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             ushort offset = 0;
             while (reader.Read())
             {
+                // A struct's members are read below as single fields, which is right for one struct but would put every
+                // field after an array of structs at the wrong offset, so stop at an array of structs.
+                if (reader.NodeType == XmlNodeType.Element && reader.Name == "struct")
+                {
+                    string structCount = reader.GetAttribute("count");
+                    if (structCount != null && structCount != "1")
+                    {
+                        Trace.WriteLine("Found an unsupported struct array " + reader.GetAttribute("name") + " skipping all fields after that.");
+                        break;
+                    }
+                }
+
                 if (reader.NodeType == XmlNodeType.Element && reader.Name == "data")
                 {
                     string inType = reader.GetAttribute("inType");
@@ -2891,10 +2903,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         GetOutputTypeForManifestTypeName(reader.GetAttribute("outType")));
                     if (inType == "win:Binary")
                     {
-                        // Check to ensure that the length field is the preceding field. 
+                        // Check to ensure that the length field is the preceding field.
                         int prevFieldIdx = ret.payloadNames.Count - 1;
                         string lengthStr = reader.GetAttribute("length");
-                        if (lengthStr != null && 0 <= prevFieldIdx &&
+                        // A count other than 1 makes this an array of blobs, which is not supported.
+                        string countStr = reader.GetAttribute("count");
+                        if ((countStr == null || countStr == "1") &&
+                            lengthStr != null && 0 <= prevFieldIdx &&
                             lengthStr == ret.payloadNames[prevFieldIdx] &&
                                 (ret.payloadFetches[prevFieldIdx].Type == typeof(int) || ret.payloadFetches[prevFieldIdx].Type == typeof(uint)))
                         {
