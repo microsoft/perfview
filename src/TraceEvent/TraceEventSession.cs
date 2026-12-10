@@ -1676,6 +1676,7 @@ namespace Microsoft.Diagnostics.Tracing.Session
                         if (s_providersByName == null)
                         {
                             SortedDictionary<string, Guid> providersByName = new SortedDictionary<string, Guid>(StringComparer.OrdinalIgnoreCase);
+                            var manifestProviderNames = new Dictionary<Guid, string>();
                             int buffSize = 0;
                             byte[] buffer = null;
                             int hr;
@@ -1696,13 +1697,31 @@ namespace Microsoft.Diagnostics.Tracing.Session
                                     hr = TraceEventNativeMethods.TdhEnumerateProviders(providersDesc, ref buffSize);
                                     if (hr == 0)
                                     {
-                                        if (providersDesc != null)
+                                        // TDH sets the count and name offsets, so each is checked against the bytes TDH
+                                        // filled (at most the buffer's size) before use.
+                                        int filledSize = Math.Min(buffSize, buffer == null ? 0 : buffer.Length);
+                                        int providersOffset = sizeof(TraceEventNativeMethods.PROVIDER_ENUMERATION_INFO);
+                                        if (providersDesc != null && providersOffset <= filledSize &&
+                                            RegisteredTraceEventParser.TdhEventParser.ValidateRange(filledSize, providersOffset,
+                                                (long)providersDesc->NumberOfProviders * sizeof(TraceEventNativeMethods.TRACE_PROVIDER_INFO)))
                                         {
                                             var providers = (TraceEventNativeMethods.TRACE_PROVIDER_INFO*)&providersDesc[1];
                                             for (int i = 0; i < providersDesc->NumberOfProviders; i++)
                                             {
-                                                var name = new string((char*)&bufferPtr[providers[i].ProviderNameOffset]);
+                                                string name;
+                                                if (!RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(bufferPtr, providers[i].ProviderNameOffset, filledSize, out name) || name == null)
+                                                {
+                                                    continue;
+                                                }
                                                 providersByName[name] = providers[i].ProviderGuid;
+
+                                                // A provider can be listed once per schema source, under different names (e.g.
+                                                // the MOF provider RmClient_RestartManager is Microsoft-Windows-RestartManager).
+                                                // SchemaSource 0 (DecodingSourceXMLFile) is a manifest.
+                                                if (providers[i].SchemaSource == 0 && !manifestProviderNames.ContainsKey(providers[i].ProviderGuid))
+                                                {
+                                                    manifestProviderNames[providers[i].ProviderGuid] = name;
+                                                }
                                             }
                                         }
                                         break;
@@ -1715,6 +1734,8 @@ namespace Microsoft.Diagnostics.Tracing.Session
                                     throw new Exception("Failed to enumerate trace providers. TdhEnumerateProviders failed HR = " + hr);
                                 }
                             }
+
+                            s_manifestProviderNames = manifestProviderNames;
 
                             // Always assign providersByName to avoid NullReferenceException on subsequent lookups
                             s_providersByName = providersByName;
@@ -1746,6 +1767,31 @@ namespace Microsoft.Diagnostics.Tracing.Session
                     }
                 }
                 return s_providerNames;
+            }
+        }
+
+        /// <summary>
+        /// For every provider registered on the system with a manifest, the name it is registered under with the
+        /// manifest.
+        /// </summary>
+        internal static Dictionary<Guid, string> ManifestProviderNames
+        {
+            get
+            {
+                if (s_manifestProviderNames == null)
+                {
+                    // Built along with ProviderNameToGuid, under the same lock, so read it under the lock too.
+                    lock (s_lock)
+                    {
+                        if (s_manifestProviderNames == null)
+                        {
+                            _ = ProviderNameToGuid;
+                        }
+                        Debug.Assert(s_manifestProviderNames != null);
+                        return s_manifestProviderNames;
+                    }
+                }
+                return s_manifestProviderNames;
             }
         }
 
@@ -1800,6 +1846,8 @@ namespace Microsoft.Diagnostics.Tracing.Session
         private static object s_lock = new object();
         private static SortedDictionary<string, Guid> s_providersByName;
         private static Dictionary<Guid, string> s_providerNames;
+        // Filled in with s_providersByName.
+        private static Dictionary<Guid, string> s_manifestProviderNames;
 
         private static int FindFreeSessionKeyword(Guid providerGuid)
         {
@@ -2988,6 +3036,20 @@ namespace Microsoft.Diagnostics.Tracing.Session
             }
 
             return ret;
+        }
+
+        /// <summary>
+        /// Finds the name 'providerGuid' is registered under with a manifest, or returns null if it is not registered
+        /// with a manifest.
+        /// This can differ from GetProviderName(Guid): Microsoft-Windows-RestartManager's manifest shares its GUID with
+        /// the MOF provider RmClient_RestartManager, which GetProviderName(Guid) may return. It sees the providers that
+        /// were registered when they were first enumerated in this process.
+        /// </summary>
+        internal static string GetManifestProviderName(Guid providerGuid)
+        {
+            string name;
+            TraceEventSession.ManifestProviderNames.TryGetValue(providerGuid, out name);
+            return name;
         }
 
         /// <summary>

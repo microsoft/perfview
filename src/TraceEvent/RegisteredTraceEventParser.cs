@@ -15,6 +15,29 @@ using System.Xml;
 namespace Microsoft.Diagnostics.Tracing.Parsers
 {
     /// <summary>
+    /// Options for RegisteredTraceEventParser.GetManifestForRegisteredProvider.
+    /// </summary>
+    [Flags]
+    public enum ManifestGenerationOptions
+    {
+        /// <summary>
+        /// The basic manifest, sufficient for most providers.
+        /// </summary>
+        None = 0,
+        /// <summary>
+        /// Also include events whose version follows more than 10 versions with no events, which
+        /// TdhEnumerateManifestProviderEvents does not list. Finding them asks the Event Log service for the provider's
+        /// versions, which makes every manifest slower to generate although few providers have such events, so it is not
+        /// done by default.
+        /// </summary>
+        IncludeNonContiguousVersions = 2,
+        /// <summary>
+        /// The most complete manifest, which is slower to generate.
+        /// </summary>
+        IncludeAll = 0xFFFF,
+    }
+
+    /// <summary>
     /// RegisteredTraceEventParser uses the standard windows provider database (TDH, what gets registered with wevtutil)
     /// to find the names of events and fields of the events).   
     /// </summary>
@@ -79,13 +102,25 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// </summary>
         public static string GetManifestForRegisteredProvider(string providerName)
         {
+            return GetManifestForRegisteredProvider(providerName, ManifestGenerationOptions.None);
+        }
+        /// <summary>
+        /// Given a provider name that has been registered with the operating system, get
+        /// a string representing the ETW manifest for that provider.    Note that this
+        /// manifest is not as rich as the original source manifest because some information
+        /// is not actually compiled into the binary manifest that is registered with the OS.  
+        /// </summary>
+        /// <param name="providerName">The name of the provider.</param>
+        /// <param name="options">What to include in the manifest beyond what TDH describes.</param>
+        public static string GetManifestForRegisteredProvider(string providerName, ManifestGenerationOptions options)
+        {
             var providerGuid = TraceEventProviders.GetProviderGuidByName(providerName);
             if (providerGuid == Guid.Empty)
             {
                 throw new ApplicationException("Could not find provider with name " + providerName);
             }
 
-            return GetManifestForRegisteredProvider(providerGuid);
+            return GetManifestForRegisteredProvider(providerGuid, options);
         }
         /// <summary>
         /// Given a provider GUID that has been registered with the operating system, get
@@ -94,6 +129,18 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// is not actually compiled into the binary manifest that is registered with the OS.  
         /// </summary>
         public static string GetManifestForRegisteredProvider(Guid providerGuid)
+        {
+            return GetManifestForRegisteredProvider(providerGuid, ManifestGenerationOptions.None);
+        }
+        /// <summary>
+        /// Given a provider GUID that has been registered with the operating system, get
+        /// a string representing the ETW manifest for that provider.    Note that this
+        /// manifest is not as rich as the original source manifest because some information
+        /// is not actually compiled into the binary manifest that is registered with the OS.  
+        /// </summary>
+        /// <param name="providerGuid">The GUID of the provider.</param>
+        /// <param name="options">What to include in the manifest beyond what TDH describes.</param>
+        public static string GetManifestForRegisteredProvider(Guid providerGuid, ManifestGenerationOptions options)
         {
             int buffSize = 84000;       // Still in the small object heap.  
             var buffer = new byte[buffSize]; // Still in the small object heap.
@@ -108,6 +155,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // We keep events of a given event number together in the output (pre-rendered XML fragments)
             string providerName = null;
             SortedDictionary<int, List<string>> events = new SortedDictionary<int, List<string>>();
+            // Versions that IncludeNonContiguousVersions looked for but could not read: KEY is the version, VALUE is the
+            // first failing TDH status. Null until one is found.
+            SortedDictionary<int, int> unreadVersions = null;
             // We keep tasks separated by task ID
             SortedDictionary<int, TaskInfo> tasks = new SortedDictionary<int, TaskInfo>();
             // Templates: KEY is the rendered XML content of the template fields, VALUE is the template name
@@ -154,29 +204,46 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
             int status;
 
+            // On success TDH sets the size to the bytes it filled, which bounds every read of the buffer.
+            int enumSize;
             for (; ; )
             {
-                int size = buffer.Length;
-                status = TdhEnumerateManifestProviderEvents(eventRecord.EventHeader.ProviderId, buffer, ref size);
-                if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
+                enumSize = buffer.Length;
+                status = TdhEnumerateManifestProviderEvents(eventRecord.EventHeader.ProviderId, buffer, ref enumSize);
+                if (status != 122 || 2_000_000 < enumSize) // 122 == Insufficient buffer keep it under 2Meg
                 {
                     break;
                 }
 
-                buffer = new byte[size];
+                buffer = new byte[enumSize];
             }
 
+            bool includeNonContiguousVersions = (options & ManifestGenerationOptions.IncludeNonContiguousVersions) != 0;
             try
             {
-                if (status == 0)
+                // TdhEnumerateManifestProviderEvents walks versions upwards and stops after 11 empty versions in a row.
+                // When the first version is above 10 it finds nothing and returns ERROR_EMPTY, e.g.
+                // CertificateServicesClient-CertEnroll, whose events are all version 90; if asked to, carry on so that
+                // the versions from the Event Log API below can still be read.
+                if (status == 0 || (status == ERROR_EMPTY && includeNonContiguousVersions))
                 {
                     const int NumberOfEventsOffset = 0;
                     const int FirstDescriptorOffset = 8;
-                    int eventCount = BitConverter.ToInt32(buffer, NumberOfEventsOffset);
-                    var descriptors = new EVENT_DESCRIPTOR[eventCount];
-                    fixed (EVENT_DESCRIPTOR* pDescriptors = descriptors)
+                    // The count is read only if TDH filled the header, and a count whose descriptors do not fit in
+                    // the bytes TDH filled is treated as no events.
+                    int enumFilledSize = status == 0 ? Math.Min(enumSize, buffer.Length) : 0;
+                    int eventCount = enumFilledSize >= FirstDescriptorOffset ? BitConverter.ToInt32(buffer, NumberOfEventsOffset) : 0;
+                    if (eventCount < 0 || FirstDescriptorOffset + (long)eventCount * sizeof(EVENT_DESCRIPTOR) > enumFilledSize)
                     {
-                        Marshal.Copy(buffer, FirstDescriptorOffset, (IntPtr)pDescriptors, descriptors.Length * sizeof(EVENT_DESCRIPTOR));
+                        eventCount = 0;
+                    }
+                    var descriptors = new EVENT_DESCRIPTOR[eventCount];
+                    if (eventCount != 0)
+                    {
+                        fixed (EVENT_DESCRIPTOR* pDescriptors = descriptors)
+                        {
+                            Marshal.Copy(buffer, FirstDescriptorOffset, (IntPtr)pDescriptors, descriptors.Length * sizeof(EVENT_DESCRIPTOR));
+                        }
                     }
 
                     // Events in the win:EventlogClassic keyword keep their Event Log message ids (Severity|Facility|Code).
@@ -185,44 +252,103 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     // 0xC000D01A. TdhGetManifestEventInformation looks events up by Id and Version only and returns the
                     // first event's fields for both; TdhGetAllEventsInformation returns every event of a version with its
                     // own metadata. So use the latter for the versions that contain classic events.
-                    var classicVersions = new HashSet<byte>();
+                    var allEventsVersions = new HashSet<byte>();
                     foreach (var descriptor in descriptors)
                     {
                         if ((descriptor.Keyword & WINEVENT_KEYWORD_EVENTLOG_CLASSIC) != 0)
                         {
-                            classicVersions.Add(descriptor.Version);
+                            allEventsVersions.Add(descriptor.Version);
                         }
                     }
 
                     // The descriptors are grouped by version, so each of those versions is read once, when the loop reaches it.
                     var versionEventInfos = new Dictionary<EVENT_DESCRIPTOR, IntPtr>();
                     int loadedVersion = -1;
+                    int versionFilledSize = 0;      // The bytes of versionBuffer that TdhGetAllEventsInformation filled.
+                    // The versions found below that the enumeration did not list. Null unless they are looked for.
+                    HashSet<byte> recoveredVersions = null;
+
+                    // The enumeration also omits every version more than 11 above the last one it found
+                    // (Microsoft-AppV-Client-StreamingUX 1 then 22-24, Microsoft-Windows-MSMPEG2VDEC 0 then 12). If asked
+                    // to, find them too: read the versions that the Event Log API reports and the enumeration did not list,
+                    // or, if the Event Log API cannot list them all, every version the enumeration did not list. Their
+                    // events also go through TdhGetAllEventsInformation, after the enumerated ones and grouped by version,
+                    // so that the enumerated events keep the names they get when processed in enumeration order.
+                    if (includeNonContiguousVersions)
+                    {
+                        var enumeratedVersions = new HashSet<byte>();
+                        foreach (var descriptor in descriptors)
+                        {
+                            enumeratedVersions.Add(descriptor.Version);
+                        }
+                        var eventLogVersions = GetEventLogVersions(providerGuid);
+
+                        recoveredVersions = new HashSet<byte>();
+                        var allDescriptors = new List<EVENT_DESCRIPTOR>(descriptors);
+                        var reportedDescriptors = new List<EVENT_DESCRIPTOR>();
+                        for (int version = 0; version <= byte.MaxValue; version++)
+                        {
+                            if (enumeratedVersions.Contains((byte)version) || (eventLogVersions != null && !eventLogVersions.Contains((byte)version)))
+                            {
+                                continue;
+                            }
+
+                            reportedDescriptors.Clear();
+                            int versionStatus;
+                            GetAllEventsInformation(providerGuid, (byte)version, ref versionBuffer, ref versionBufferSize, versionEventInfos, out versionStatus, reportedDescriptors);
+                            if (versionStatus != 0 && versionStatus != ERROR_NOT_FOUND)
+                            {
+                                // The version may have events. They are not enumerated, so their descriptors are not
+                                // known and they cannot be looked up one by one either. Say so rather than silently
+                                // leave them out.
+                                AddUnreadVersion(ref unreadVersions, version, versionStatus);
+                            }
+                            foreach (var reportedDescriptor in reportedDescriptors)
+                            {
+                                // Only this version's events; any other version is either enumerated or read on its own.
+                                if (reportedDescriptor.Version == version)
+                                {
+                                    allEventsVersions.Add(reportedDescriptor.Version);
+                                    recoveredVersions.Add(reportedDescriptor.Version);
+                                    allDescriptors.Add(reportedDescriptor);
+                                }
+                            }
+                        }
+                        descriptors = allDescriptors.ToArray();
+                    }
 
                     foreach (var descriptor in descriptors)
                     {
-                        if (descriptor.Version != loadedVersion && classicVersions.Contains(descriptor.Version))
+                        if (descriptor.Version != loadedVersion && allEventsVersions.Contains(descriptor.Version))
                         {
                             loadedVersion = descriptor.Version;
-                            GetAllEventsInformation(providerGuid, descriptor.Version, ref versionBuffer, ref versionBufferSize, versionEventInfos);
+                            versionFilledSize = GetAllEventsInformation(providerGuid, descriptor.Version, ref versionBuffer, ref versionBufferSize, versionEventInfos, out _);
                         }
 
                         IntPtr versionEventInfo;
+                        int manifestFilledSize = 0;     // The bytes of buffer that TdhGetManifestEventInformation filled.
                         if (!versionEventInfos.TryGetValue(descriptor, out versionEventInfo))
                         {
                             for (; ; )
                             {
-                                int size = buffer.Length;
-                                status = TdhGetManifestEventInformation(eventRecord.EventHeader.ProviderId, descriptor, buffer, ref size);
-                                if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
+                                manifestFilledSize = buffer.Length;
+                                status = TdhGetManifestEventInformation(eventRecord.EventHeader.ProviderId, descriptor, buffer, ref manifestFilledSize);
+                                if (status != 122 || 2_000_000 < manifestFilledSize) // 122 == Insufficient buffer keep it under 2Meg
                                 {
                                     break;
                                 }
 
-                                buffer = new byte[size];
+                                buffer = new byte[manifestFilledSize];
                             }
 
                             if (status != 0)
                             {
+                                // A recovered event that neither its version's batch nor TdhGetManifestEventInformation
+                                // could read this time is reported, like a version that could not be read at all.
+                                if (recoveredVersions != null && recoveredVersions.Contains(descriptor.Version))
+                                {
+                                    AddUnreadVersion(ref unreadVersions, descriptor.Version, status);
+                                }
                                 continue;
                             }
                         }
@@ -230,16 +356,26 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         fixed (byte* manifestEventInfoBuff = buffer)
                         {
                             byte* eventInfoBuff = versionEventInfo != IntPtr.Zero ? (byte*)versionEventInfo : manifestEventInfoBuff;
+                            // The bytes from eventInfoBuff to the end of what TDH filled.  GetAllEventsInformation keeps
+                            // only TRACE_EVENT_INFOs that pass ValidateEventInfo within its filled bytes, so only those from
+                            // TdhGetManifestEventInformation are validated here.
+                            int eventInfoLength = versionEventInfo != IntPtr.Zero ?
+                                versionFilledSize - (int)(eventInfoBuff - versionBuffer) : Math.Min(manifestFilledSize, buffer.Length);
                             var eventInfo = (TRACE_EVENT_INFO*)eventInfoBuff;
+                            if (versionEventInfo == IntPtr.Zero && !TdhEventParser.ValidateEventInfo(eventInfo, eventInfoLength))
+                            {
+                                // Reported like any other recovered event that could not be read.
+                                if (recoveredVersions != null && recoveredVersions.Contains(descriptor.Version))
+                                {
+                                    AddUnreadVersion(ref unreadVersions, descriptor.Version, ERROR_INVALID_DATA);
+                                }
+                                continue;
+                            }
                             EVENT_PROPERTY_INFO* propertyInfos = &eventInfo->EventPropertyInfoArray;
 
                             if (providerName == null)
                             {
-                                if (eventInfo->ProviderNameOffset != 0)
-                                {
-                                    providerName = new string((char*)(&eventInfoBuff[eventInfo->ProviderNameOffset]));
-                                }
-                                else
+                                if (!TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->ProviderNameOffset, eventInfoLength, out providerName) || providerName == null)
                                 {
                                     providerName = "provider(" + eventInfo->ProviderGuid.ToString() + ")";
                                 }
@@ -247,9 +383,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                             // Compute task name
                             string taskName = null;
-                            if (eventInfo->TaskNameOffset != 0)
+                            string rawTaskName;
+                            if (TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->TaskNameOffset, eventInfoLength, out rawTaskName) && rawTaskName != null)
                             {
-                                taskName = MakeLegalIdentifier((new string((char*)(&eventInfoBuff[eventInfo->TaskNameOffset]))));
+                                taskName = MakeLegalIdentifier(rawTaskName);
                             }
                             if (taskName == null)
                             {
@@ -267,11 +404,14 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                             // Compute opcode name
                             string opcodeName = "";
+                            bool hasOpcodeName = eventInfo->OpcodeNameOffset != 0;
                             if (eventInfo->EventDescriptor.Opcode != 0)
                             {
-                                if (eventInfo->OpcodeNameOffset != 0)
+                                string rawOpcodeName;
+                                hasOpcodeName = TdhEventParser.TryReadUnicodeString(eventInfoBuff, eventInfo->OpcodeNameOffset, eventInfoLength, out rawOpcodeName) && rawOpcodeName != null;
+                                if (hasOpcodeName)
                                 {
-                                    opcodeName = MakeLegalIdentifier((new string((char*)(&eventInfoBuff[eventInfo->OpcodeNameOffset]))));
+                                    opcodeName = MakeLegalIdentifier(rawOpcodeName);
                                 }
                                 else
                                 {
@@ -284,7 +424,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             if (opcodeNames.TryGetValue(opcodeName, out opcodeNumForName) && opcodeNumForName != eventInfo->EventDescriptor.Opcode)
                             {
                                 // If we did not find a name, use 'opcode and the disambiguator
-                                if (eventInfo->OpcodeNameOffset == 0)
+                                if (!hasOpcodeName)
                                 {
                                     opcodeName = "opcode";
                                 }
@@ -373,20 +513,27 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             {
                                 string[] propertyNames = new string[eventInfo->TopLevelPropertyCount];
                                 var templateSb = new StringBuilder();
+                                // A property whose name, count or length cannot be read leaves the event without a template.
+                                bool templateWritten = true;
                                 using (var tw = XmlWriter.Create(templateSb, fragmentSettings))
                                 {
                                     for (int j = 0; j < eventInfo->TopLevelPropertyCount; j++)
                                     {
                                         EVENT_PROPERTY_INFO* propertyInfo = &propertyInfos[j];
-                                        var propertyName = new string((char*)(&eventInfoBuff[propertyInfo->NameOffset]));
+                                        string propertyName;
+                                        if (!TdhEventParser.TryReadUnicodeString(eventInfoBuff, propertyInfo->NameOffset, eventInfoLength, out propertyName) || propertyName == null)
+                                        {
+                                            templateWritten = false;
+                                            break;
+                                        }
                                         propertyNames[j] = propertyName;
                                         string mapAttrib = null;
 
-                                        // Deal with any maps (bit fields or enumerations)
-                                        if (propertyInfo->MapNameOffset != 0)
+                                        // Deal with any maps (bit fields or enumerations).  A map name that cannot be read is
+                                        // skipped, as TdhEventParser does.
+                                        string mapName;
+                                        if (TdhEventParser.TryReadUnicodeString(eventInfoBuff, propertyInfo->MapNameOffset, eventInfoLength, out mapName) && mapName != null)
                                         {
-                                            string mapName = new string((char*)(&eventInfoBuff[propertyInfo->MapNameOffset]));
-
                                             if (enumBuffer == null)
                                             {
                                                 enumBuffer = (byte*)System.Runtime.InteropServices.Marshal.AllocHGlobal(buffSize);
@@ -399,14 +546,25 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                                 // TDH sets the size to the bytes it used, so pass enumBuffer's full size each time.
                                                 int enumBufferSize = buffSize;
                                                 var hr = TdhGetEventMapInformation(&eventRecord, mapName, enumInfo, ref enumBufferSize);
-                                                if (hr == 0)
+                                                // TDH sets enumBufferSize to the bytes it filled, which bounds every read below.
+                                                string enumName;
+                                                // We only support manifest enums for now.
+                                                if (hr == 0 && enumBufferSize <= buffSize && TdhEventParser.ValidateMapInfo(enumInfo, enumBufferSize) &&
+                                                    (enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP ||
+                                                     enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP) &&
+                                                    TdhEventParser.TryReadMapName(enumInfo, enumBuffer, enumBufferSize, out enumName))
                                                 {
-                                                    // We only support manifest enums for now.  
-                                                    if (enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP ||
-                                                        enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP)
+                                                    // Read every entry name first, so that a map with an unreadable entry is skipped whole.
+                                                    EVENT_MAP_ENTRY* mapEntries = &enumInfo->MapEntryArray;
+                                                    var valueNames = new string[enumInfo->EntryCount];
+                                                    bool entriesRead = true;
+                                                    for (int k = 0; k < enumInfo->EntryCount && entriesRead; k++)
                                                     {
-                                                        string enumName = new string((char*)(&enumBuffer[enumInfo->NameOffset]));
+                                                        entriesRead = TdhEventParser.TryReadUnicodeString(enumBuffer, mapEntries[k].NameOffset, enumBufferSize, out valueNames[k]) && valueNames[k] != null;
+                                                    }
 
+                                                    if (entriesRead)
+                                                    {
                                                         // Render map XML using XmlWriter
                                                         var mapSb = new StringBuilder();
                                                         using (var mw = XmlWriter.Create(mapSb, fragmentSettings))
@@ -416,11 +574,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                                                     ? "valueMap" : "bitMap");
                                                             mw.WriteAttributeString("name", enumName);
 
-                                                            EVENT_MAP_ENTRY* mapEntries = &enumInfo->MapEntryArray;
                                                             for (int k = 0; k < enumInfo->EntryCount; k++)
                                                             {
                                                                 int value = mapEntries[k].Value;
-                                                                string valueName = new string((char*)(&enumBuffer[mapEntries[k].NameOffset])).Trim();
+                                                                string valueName = valueNames[k].Trim();
                                                                 string stringId = $"map_{enumName}{valueName}";
 
                                                                 mw.WriteStartElement("map");
@@ -455,12 +612,23 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                         string countAttrib = null;
                                         string lengthAttrib = null;
 
+                                        // The count or length names an earlier property.
                                         if ((propertyInfo->Flags & PROPERTY_FLAGS.ParamCount) != 0)
                                         {
+                                            if (propertyInfo->CountOrCountIndex >= j)
+                                            {
+                                                templateWritten = false;
+                                                break;
+                                            }
                                             countAttrib = propertyNames[propertyInfo->CountOrCountIndex];
                                         }
                                         else if ((propertyInfo->Flags & PROPERTY_FLAGS.ParamLength) != 0)
                                         {
+                                            if (propertyInfo->LengthOrLengthIndex >= j)
+                                            {
+                                                templateWritten = false;
+                                                break;
+                                            }
                                             lengthAttrib = propertyNames[propertyInfo->LengthOrLengthIndex];
                                         }
 
@@ -491,17 +659,20 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     }
                                 }
 
-                                // Template dedup using rendered content
-                                string templateContent = templateSb.ToString();
-                                if (!templateIntern.TryGetValue(templateContent, out templateName))
+                                // Template dedup using rendered content.  A malformed TRACE_EVENT_INFO gets no template.
+                                if (templateWritten)
                                 {
-                                    templateName = eventName + "Args";
-                                    if (eventInfo->EventDescriptor.Version > 0)
+                                    string templateContent = templateSb.ToString();
+                                    if (!templateIntern.TryGetValue(templateContent, out templateName))
                                     {
-                                        templateName += "_V" + eventInfo->EventDescriptor.Version;
-                                    }
+                                        templateName = eventName + "Args";
+                                        if (eventInfo->EventDescriptor.Version > 0)
+                                        {
+                                            templateName += "_V" + eventInfo->EventDescriptor.Version;
+                                        }
 
-                                    templateIntern[templateContent] = templateName;
+                                        templateIntern[templateContent] = templateName;
+                                    }
                                 }
                             }
 
@@ -562,7 +733,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
             if (providerName == null)
             {
-                throw new ApplicationException("Could not find provider with at GUID of " + providerGuid.ToString());
+                throw new ApplicationException("Could not find provider with at GUID of " + providerGuid.ToString() +
+                    (unreadVersions != null ? "." + DescribeUnreadVersions(unreadVersions) : ""));
             }
 
             // Now write the XML using XmlWriter
@@ -681,6 +853,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         writer.WriteRaw(eventXml);
                     }
                 }
+                if (unreadVersions != null)
+                {
+                    writer.WriteComment(DescribeUnreadVersions(unreadVersions) + " ");
+                }
                 writer.WriteEndElement(); // events
 
                 // Templates
@@ -726,6 +902,56 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         }
 
         #region private
+        /// <summary>
+        /// Opens the Event Log (wevtapi) metadata of the provider, or returns IntPtr.Zero if the provider is not a
+        /// registered Event Log publisher or wevtapi cannot read it. The caller must EvtClose the handle.
+        /// </summary>
+        private static IntPtr OpenEventLogPublisher(Guid providerGuid)
+        {
+            try
+            {
+                // EvtOpenPublisherMetadata takes the publisher name, which is the name TDH lists for the GUID's
+                // manifest. TDH can also list the GUID under a MOF name (RmClient_RestartManager for
+                // Microsoft-Windows-RestartManager). No other name is tried, since it could open a different provider's
+                // publisher.
+                string publisherName;
+                try
+                {
+                    publisherName = TraceEventProviders.GetManifestProviderName(providerGuid);
+                }
+                catch (Exception)
+                {
+                    // TdhEnumerateProviders failed (it throws, not returns); the manifest is still written, without
+                    // the Event Log details.
+                    return IntPtr.Zero;
+                }
+
+                if (publisherName == null)
+                {
+                    return IntPtr.Zero;
+                }
+
+                IntPtr publisherMetadata = EvtOpenPublisherMetadata(IntPtr.Zero, publisherName, null, 0, 0);
+                if (publisherMetadata != IntPtr.Zero && GetPublisherGuid(publisherMetadata) != providerGuid)
+                {
+                    // The name was looked up when this process first enumerated the providers, so it may now belong to
+                    // another publisher.
+                    EvtClose(publisherMetadata);
+                    return IntPtr.Zero;
+                }
+
+                return publisherMetadata;
+            }
+            catch (DllNotFoundException)
+            {
+                return IntPtr.Zero;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return IntPtr.Zero;
+            }
+        }
+
         // Borrowed from Core CLR System.Globalization.CultureInfo
         private static string IetfLanguageTag(CultureInfo culture)
         {
@@ -741,14 +967,43 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
         }
 
+        // Records that the events of 'version' could not be read, keeping the first failing status.
+        private static void AddUnreadVersion(ref SortedDictionary<int, int> unreadVersions, int version, int status)
+        {
+            if (unreadVersions == null)
+            {
+                unreadVersions = new SortedDictionary<int, int>();
+            }
+            if (!unreadVersions.ContainsKey(version))
+            {
+                unreadVersions[version] = status;
+            }
+        }
+
+        // " The events of these versions could not be read (TDH status): 22 (122) 90 (13)"
+        private static string DescribeUnreadVersions(SortedDictionary<int, int> unreadVersions)
+        {
+            var unread = new StringBuilder(" The events of these versions could not be read (TDH status):");
+            foreach (var unreadVersion in unreadVersions)
+            {
+                unread.Append(' ').Append(unreadVersion.Key).Append(" (").Append(unreadVersion.Value).Append(')');
+            }
+            return unread.ToString();
+        }
+
         /// <summary>
         /// Reads every event of 'version' with TdhGetAllEventsInformation into 'buffer', which the caller owns and
-        /// frees, allocating or growing it as needed. 'eventInfos' is refilled with each event's TRACE_EVENT_INFO,
-        /// keyed by descriptor; the infos point into 'buffer' and are valid until the next call. If the call fails,
-        /// or tdh.dll on this OS does not export it, 'eventInfos' is left empty and the caller falls back to
-        /// TdhGetManifestEventInformation.
+        /// frees, allocating or growing it as needed. 'eventInfos' is cleared, then, unless 'reported' is given, refilled
+        /// with each event's TRACE_EVENT_INFO, keyed by descriptor; the infos point into 'buffer' and are valid until the
+        /// next call. If 'reported' is given, the descriptors are appended to it instead, in the order TDH returned
+        /// them. Returns the bytes of 'buffer' that TDH filled. If the call fails, or tdh.dll on this OS does not export
+        /// it, 'eventInfos' is left empty, 0 is returned, and the caller falls back to TdhGetManifestEventInformation,
+        /// as it also does for an event whose TRACE_EVENT_INFO does not fit in the filled bytes. 'status' is
+        /// TdhGetAllEventsInformation's status: ERROR_NOT_FOUND if the version has no events, ERROR_PROC_NOT_FOUND if
+        /// tdh.dll does not export it, or ERROR_INVALID_DATA if an event's TRACE_EVENT_INFO, or the table of them, does
+        /// not fit in the filled bytes.
         /// </summary>
-        private static void GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos)
+        private static int GetAllEventsInformation(Guid providerGuid, byte version, ref byte* buffer, ref int bufferSize, Dictionary<EVENT_DESCRIPTOR, IntPtr> eventInfos, out int status, List<EVENT_DESCRIPTOR> reported = null)
         {
             eventInfos.Clear();
 
@@ -757,7 +1012,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             eventRecord.EventHeader.ProviderId = providerGuid;
             eventRecord.EventHeader.Version = version;
 
-            int count, status;
+            int count, size;
             try
             {
                 for (; ; )
@@ -767,7 +1022,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         buffer = (byte*)Marshal.AllocHGlobal(bufferSize);
                     }
 
-                    int size = bufferSize;
+                    size = bufferSize;
                     // pIndex is the position of the event whose Id matches the record's, not an offset to the first.
                     status = TdhGetAllEventsInformation(&eventRecord, IntPtr.Zero, out _, out count, buffer, ref size);
                     if (status != 122 || 2_000_000 < size) // 122 == Insufficient buffer keep it under 2Meg
@@ -783,20 +1038,164 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             catch (EntryPointNotFoundException)
             {
                 // tdh.dll on this OS does not export TdhGetAllEventsInformation.
-                return;
+                status = ERROR_PROC_NOT_FOUND;
+                return 0;
             }
 
-            if (status != 0)
+            // On success TDH sets 'size' to the bytes it filled, which bounds every read of the buffer.
+            size = Math.Min(size, bufferSize);
+            if (status != 0 || count < 0 || (long)count * sizeof(TRACE_EVENT_INFO*) > size)
             {
-                return;
+                if (status == 0)
+                {
+                    status = ERROR_INVALID_DATA;
+                }
+                return 0;
             }
 
             // The buffer starts with 'count' TRACE_EVENT_INFO pointers into itself.
             var versionEventInfos = (TRACE_EVENT_INFO**)buffer;
             for (int i = 0; i < count; i++)
             {
-                eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
+                long offset = (byte*)versionEventInfos[i] - buffer;
+                if (0 <= offset && offset <= size && TdhEventParser.ValidateEventInfo(versionEventInfos[i], size - (int)offset))
+                {
+                    if (reported != null)
+                    {
+                        reported.Add(versionEventInfos[i]->EventDescriptor);
+                    }
+                    else
+                    {
+                        eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
+                    }
+                }
+                else if (reported != null)
+                {
+                    // Its descriptor cannot be read, so the event cannot be looked up one by one either.
+                    status = ERROR_INVALID_DATA;
+                }
             }
+
+            return size;
+        }
+
+        /// <summary>
+        /// The event versions that the Event Log API (wevtapi) reports for the provider's manifest, as TDH sees them,
+        /// or null if the provider is not a registered Event Log publisher or wevtapi cannot read all of them.
+        /// </summary>
+        /// <remarks>
+        /// wevtapi reports win:EventlogClassic events by their whole Event Log message id (e.g. 0xC0060001) with
+        /// Version 0, while TDH sees the descriptor the manifest compiler stored, whose Version is bits 16-23 of that
+        /// id (Volsnap's 0xC0060001 is version 6). That packing is observed, not documented, so for an id wider than
+        /// 16 bits return both candidates; asking TdhGetAllEventsInformation about a version with no events costs
+        /// one failed call.
+        /// </remarks>
+        private static HashSet<byte> GetEventLogVersions(Guid providerGuid)
+        {
+            IntPtr publisherMetadata = OpenEventLogPublisher(providerGuid);
+            if (publisherMetadata == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            IntPtr eventMetadataEnum = IntPtr.Zero;
+            try
+            {
+                eventMetadataEnum = EvtOpenEventMetadataEnum(publisherMetadata, 0);
+                if (eventMetadataEnum == IntPtr.Zero)
+                {
+                    return null;
+                }
+
+                var versions = new HashSet<byte>();
+                IntPtr eventMetadata;
+                while ((eventMetadata = EvtNextEventMetadata(eventMetadataEnum, 0)) != IntPtr.Zero)
+                {
+                    try
+                    {
+                        uint id, version;
+                        if (!TryGetEventMetadataUInt32(eventMetadata, EventMetadataEventID, out id) ||
+                            !TryGetEventMetadataUInt32(eventMetadata, EventMetadataEventVersion, out version))
+                        {
+                            // The list would be incomplete.
+                            return null;
+                        }
+
+                        versions.Add((byte)version);
+                        if (id > ushort.MaxValue)
+                        {
+                            versions.Add((byte)(id >> 16));
+                        }
+                    }
+                    finally
+                    {
+                        EvtClose(eventMetadata);
+                    }
+                }
+
+                // EvtNextEventMetadata returns ERROR_NO_MORE_ITEMS at the end of the list; anything else means the
+                // list is incomplete.
+                return Marshal.GetLastWin32Error() == 259 ? versions : null;
+            }
+            catch (DllNotFoundException)
+            {
+                return null;
+            }
+            catch (EntryPointNotFoundException)
+            {
+                return null;
+            }
+            finally
+            {
+                if (eventMetadataEnum != IntPtr.Zero)
+                {
+                    EvtClose(eventMetadataEnum);
+                }
+                EvtClose(publisherMetadata);
+            }
+        }
+
+        // Reads an EvtVarTypeUInt32 property of an event metadata handle.
+        private static bool TryGetEventMetadataUInt32(IntPtr eventMetadata, int propertyId, out uint value)
+        {
+            // EVT_VARIANT: 8-byte value union, then DWORD Count, then DWORD Type.
+            const int EvtVariantSize = 16;
+            const int EvtVarTypeUInt32 = 8;
+            byte* variant = stackalloc byte[EvtVariantSize];
+            int used;
+            value = 0;
+            if (!EvtGetEventMetadataProperty(eventMetadata, propertyId, 0, EvtVariantSize, variant, out used) ||
+                used < EvtVariantSize || *(int*)(variant + 12) != EvtVarTypeUInt32)
+            {
+                return false;
+            }
+
+            value = *(uint*)variant;
+            return true;
+        }
+
+        // The GUID of a publisher metadata handle, or Guid.Empty if it cannot be read.
+        private static Guid GetPublisherGuid(IntPtr publisherMetadata)
+        {
+            // EVT_VARIANT (EvtVarTypeGuid: the value is a pointer to the GUID, which follows it in the buffer).
+            const int EvtVariantSize = 16;
+            const int EvtVarTypeGuid = 15;
+            const int BufferSize = EvtVariantSize + 16;
+            byte* buffer = stackalloc byte[BufferSize];
+            int used;
+            if (!EvtGetPublisherMetadataProperty(publisherMetadata, PublisherMetadataPublisherGuid, 0, BufferSize, buffer, out used) ||
+                used < EvtVariantSize || used > BufferSize || *(int*)(buffer + 12) != EvtVarTypeGuid)
+            {
+                return Guid.Empty;
+            }
+
+            // Read the GUID only if it lies within the bytes wevtapi wrote.
+            long guidOffset = *(byte**)buffer - buffer;
+            if (guidOffset < EvtVariantSize || guidOffset > used - sizeof(Guid))
+            {
+                return Guid.Empty;
+            }
+            return *(Guid*)(buffer + guidOffset);
         }
 
         private static string MakeLegalIdentifier(string name)
@@ -1048,7 +1447,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             /// <returns></returns>
             public DynamicTraceEventData ParseEventMetaData()
             {
-                if (!ValidateEventInfo())
+                if (!ValidateEventInfo(eventInfo, eventInfoLength))
                 {
                     return null;
                 }
@@ -1360,7 +1759,8 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Returns null if it does not know how to parse it or if the metadata fails validation.
             internal static unsafe IDictionary<long, string> ParseMap(EVENT_MAP_INFO* enumInfo, byte* enumBuffer, int enumBufferLength)
             {
-                if (enumInfo == null || !ValidateRange(enumBufferLength, 0, EventMapInfoEntryArrayOffset))
+                // The entry array must fit within the buffer before we can index into it below.
+                if (!ValidateMapInfo(enumInfo, enumBufferLength))
                 {
                     return null;
                 }
@@ -1368,13 +1768,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 // We only support manifest enums for now.
                 if (enumInfo->Flag != MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP &&
                     enumInfo->Flag != MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP)
-                {
-                    return null;
-                }
-
-                // The entry array must fit within the buffer before we can index into it below.
-                if (enumInfo->EntryCount < 0 ||
-                    !ValidateRange(enumBufferLength, EventMapInfoEntryArrayOffset, (long)enumInfo->EntryCount * EventMapEntrySize))
                 {
                     return null;
                 }
@@ -1398,6 +1791,15 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 return map;
             }
 
+            // Returns true if the EVENT_MAP_INFO header and its entry array lie within 'enumBufferLength' bytes.
+            internal static unsafe bool ValidateMapInfo(EVENT_MAP_INFO* enumInfo, int enumBufferLength)
+            {
+                return enumInfo != null &&
+                    ValidateRange(enumBufferLength, 0, EventMapInfoEntryArrayOffset) &&
+                    enumInfo->EntryCount >= 0 &&
+                    ValidateRange(enumBufferLength, EventMapInfoEntryArrayOffset, (long)enumInfo->EntryCount * EventMapEntrySize);
+            }
+
             // Reads the map's name (EVENT_MAP_INFO.NameOffset) from 'enumBuffer', bounds-checked against
             // 'enumBufferLength'.  Returns false if the name offset is missing or out of range.
             internal static unsafe bool TryReadMapName(EVENT_MAP_INFO* enumInfo, byte* enumBuffer, int enumBufferLength, out string mapName)
@@ -1412,7 +1814,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Validates the fixed-size TRACE_EVENT_INFO header and that the declared property array fits within
             // the buffer.  This is the minimum required before ParseFields can safely index into the property
             // array; individual string offsets and field ranges are bounds-checked at the point they are read.
-            private bool ValidateEventInfo()
+            internal static bool ValidateEventInfo(TRACE_EVENT_INFO* eventInfo, int eventInfoLength)
             {
                 if (eventInfo == null || !ValidateRange(eventInfoLength, 0, TraceEventInfoPropertyArrayOffset))
                 {
@@ -1444,7 +1846,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
 
             // Returns true if [offset, offset + size) lies entirely within a buffer of 'bufferLength' bytes.
-            private static bool ValidateRange(int bufferLength, int offset, long size)
+            internal static bool ValidateRange(int bufferLength, int offset, long size)
             {
                 return bufferLength >= 0 &&
                     offset >= 0 &&
@@ -1456,7 +1858,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Reads a null-terminated Unicode string starting at 'offset' in 'buffer', refusing to read past
             // 'bufferLength'.  An offset of 0 means the string is absent (returns true with a null value); any
             // other offset that is out of range or lacks a terminator within the buffer returns false.
-            private static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
+            internal static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
             {
                 value = null;
                 if (offset == 0)
@@ -1742,6 +2144,43 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
         // win:EventlogClassic in winmeta.xml: events that keep their Event Log (ReportEvent) message ids.
         private const ulong WINEVENT_KEYWORD_EVENTLOG_CLASSIC = 0x80000000000000;
+
+        // TdhEnumerateManifestProviderEvents: no events found (winerror.h).
+        private const int ERROR_EMPTY = 4306;
+
+        // TdhGetAllEventsInformation: the version has no events (winerror.h).
+        private const int ERROR_NOT_FOUND = 1168;
+
+        // GetAllEventsInformation: tdh.dll does not export TdhGetAllEventsInformation (winerror.h).
+        private const int ERROR_PROC_NOT_FOUND = 127;
+
+        // GetAllEventsInformation: TdhGetAllEventsInformation's output does not fit in the bytes it reported (winerror.h).
+        private const int ERROR_INVALID_DATA = 13;
+
+        // EVT_EVENT_METADATA_PROPERTY_ID (winevt.h)
+        private const int EventMetadataEventID = 0;
+        private const int EventMetadataEventVersion = 1;
+
+        // EVT_PUBLISHER_METADATA_PROPERTY_ID (winevt.h)
+        private const int PublisherMetadataPublisherGuid = 0;
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetPublisherMetadataProperty(IntPtr publisherMetadata, int propertyId, int flags, int bufferSize, byte* buffer, out int bufferUsed);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern IntPtr EvtOpenEventMetadataEnum(IntPtr publisherMetadata, int flags);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern IntPtr EvtNextEventMetadata(IntPtr eventMetadataEnum, int flags);
+
+        [DllImport("wevtapi.dll", SetLastError = true)]
+        private static extern bool EvtGetEventMetadataProperty(IntPtr eventMetadata, int propertyId, int flags, int bufferSize, byte* buffer, out int bufferUsed);
+
+        [DllImport("wevtapi.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr EvtOpenPublisherMetadata(IntPtr session, string publisherId, string logFilePath, int locale, int flags);
+
+        [DllImport("wevtapi.dll")]
+        private static extern bool EvtClose(IntPtr handle);
         #endregion
     }
 
