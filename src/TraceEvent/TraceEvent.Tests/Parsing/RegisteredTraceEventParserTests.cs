@@ -238,6 +238,27 @@ namespace TraceEventTests
         }
 
         /// <summary>
+        /// Test that an event's manifest name is kept. Application Error event 1000 is named UserCrashLog, while its
+        /// symbol comes from its task, ApplicationCrashingEvents.  TDH decodes event names only on Windows 10 1709 (build
+        /// 16299) and later.
+        /// </summary>
+        [WindowsBuildFact(16299)]
+        public void GetManifestForRegisteredProvider_IncludesEventName()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Application Error");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var eventNode = (XmlElement)xmlDoc.SelectSingleNode("//e:event[@value='1000'][@version='0']", nsmgr);
+            Assert.NotNull(eventNode);
+            _output.WriteLine(eventNode.OuterXml);
+            Assert.Equal("UserCrashLog", eventNode.GetAttribute("name"));
+        }
+
+        /// <summary>
         /// Test that events sharing an Id and Version keep their own fields. Kerberos event 13 is two Event Log
         /// message ids, 0x0000000D and 0x8000000D, that differ only in the severity bits.
         /// </summary>
@@ -362,6 +383,156 @@ namespace TraceEventTests
 
                 Assert.Null(RegisteredTraceEventParser.TdhEventParser.ParseMap(eventMap, eventMapBuffer, buffer.Length));
             }
+        }
+
+        /// <summary>
+        /// Test that ValidateEventInfo, which GetManifestForRegisteredProvider uses to skip malformed events, accepts a
+        /// TRACE_EVENT_INFO that fits and rejects one whose header or property array does not fit, or whose counts are invalid.
+        /// </summary>
+        [Fact]
+        public unsafe void ValidateEventInfo_RejectsHeaderOrPropertiesOutsideBuffer()
+        {
+            byte[] buffer = CreateSinglePropertyEventInfoBuffer();
+            fixed (byte* eventInfoBuffer = buffer)
+            {
+                var eventInfo = (RegisteredTraceEventParser.TRACE_EVENT_INFO*)eventInfoBuffer;
+                Assert.True(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, buffer.Length));
+
+                // The header does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, EventInfoPropertyArrayOffset - 1));
+
+                // The property array does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, EventInfoPropertyArrayOffset + EventPropertyInfoSize - 1));
+
+                // More top-level properties than properties.
+                eventInfo->TopLevelPropertyCount = 2;
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, buffer.Length));
+
+                // A negative property count.
+                eventInfo->TopLevelPropertyCount = 0;
+                eventInfo->PropertyCount = -1;
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateEventInfo(eventInfo, buffer.Length));
+            }
+        }
+
+        /// <summary>
+        /// Test that ValidateMapInfo, which GetManifestForRegisteredProvider uses to skip malformed maps, accepts an
+        /// EVENT_MAP_INFO that fits and rejects one whose header or entry array does not fit, or whose entry count is negative.
+        /// </summary>
+        [Fact]
+        public unsafe void ValidateMapInfo_RejectsHeaderOrEntriesOutsideBuffer()
+        {
+            byte[] buffer = CreateMapInfoBuffer();
+            fixed (byte* eventMapBuffer = buffer)
+            {
+                var eventMap = (RegisteredTraceEventParser.EVENT_MAP_INFO*)eventMapBuffer;
+                Assert.True(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, buffer.Length));
+
+                // The header does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, EventMapInfoEntryArrayOffset - 1));
+
+                // The entry array does not fit.
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, EventMapInfoEntryArrayOffset + EventMapEntrySize - 1));
+
+                // A negative entry count.
+                eventMap->EntryCount = -1;
+                Assert.False(RegisteredTraceEventParser.TdhEventParser.ValidateMapInfo(eventMap, buffer.Length));
+            }
+        }
+
+        /// <summary>
+        /// Test that ReadEventDescriptors reads a TdhEnumerateManifestProviderEvents result, and returns no descriptors,
+        /// without throwing, for a zero or negative count, a count whose descriptors do not fit, or an unfilled header.
+        /// </summary>
+        [Fact]
+        public unsafe void ReadEventDescriptors_ReturnsNoneForCountsThatDoNotFit()
+        {
+            int descriptorSize = sizeof(RegisteredTraceEventParser.EVENT_DESCRIPTOR);
+            byte[] buffer = new byte[8 + 2 * descriptorSize];
+            BitConverter.GetBytes(13).CopyTo(buffer, 8);                    // First descriptor's Id
+            BitConverter.GetBytes(14).CopyTo(buffer, 8 + descriptorSize);   // Second descriptor's Id
+
+            BitConverter.GetBytes(2).CopyTo(buffer, 0);
+            RegisteredTraceEventParser.EVENT_DESCRIPTOR[] descriptors = RegisteredTraceEventParser.ReadEventDescriptors(buffer, buffer.Length);
+            Assert.Equal(new ushort[] { 13, 14 }, descriptors.Select(d => d.Id));
+
+            // The second descriptor is not in the filled bytes.
+            Assert.Empty(RegisteredTraceEventParser.ReadEventDescriptors(buffer, buffer.Length - 1));
+
+            // The header is not filled.
+            Assert.Empty(RegisteredTraceEventParser.ReadEventDescriptors(buffer, 7));
+
+            BitConverter.GetBytes(0).CopyTo(buffer, 0);
+            Assert.Empty(RegisteredTraceEventParser.ReadEventDescriptors(buffer, buffer.Length));
+
+            BitConverter.GetBytes(-1).CopyTo(buffer, 0);
+            Assert.Empty(RegisteredTraceEventParser.ReadEventDescriptors(buffer, buffer.Length));
+        }
+
+        /// <summary>
+        /// Test that FindDescriptorsSharingIdAndVersion finds the classic events that TdhGetManifestEventInformation cannot
+        /// tell apart, such as Kerberos event 13's two message ids, and no others.
+        /// </summary>
+        [Fact]
+        public void FindDescriptorsSharingIdAndVersion_FindsOnlySiblings()
+        {
+            var info = new RegisteredTraceEventParser.EVENT_DESCRIPTOR { Id = 13, Version = 0, Opcode = 0 };
+            var error = new RegisteredTraceEventParser.EVENT_DESCRIPTOR { Id = 13, Version = 0, Opcode = 128 };
+            var otherVersion = new RegisteredTraceEventParser.EVENT_DESCRIPTOR { Id = 13, Version = 1 };
+            var otherId = new RegisteredTraceEventParser.EVENT_DESCRIPTOR { Id = 14, Version = 0 };
+
+            var shared = RegisteredTraceEventParser.FindDescriptorsSharingIdAndVersion(new[] { info, error, otherVersion, otherId });
+
+            Assert.Equal(2, shared.Count);
+            Assert.Contains(info, shared);
+            Assert.Contains(error, shared);
+        }
+
+        /// <summary>
+        /// Test that TryReadTemplatePropertyNames, which GetManifestForRegisteredProvider calls before reading any map, reads
+        /// the property names and rejects an unreadable name or a count or length that does not name an earlier property.
+        /// </summary>
+        [Fact]
+        public unsafe void TryReadTemplatePropertyNames_RejectsUnreadableNamesAndForwardReferences()
+        {
+            byte[] buffer = CreateSinglePropertyEventInfoBuffer();
+            fixed (byte* eventInfoBuffer = buffer)
+            {
+                var eventInfo = (RegisteredTraceEventParser.TRACE_EVENT_INFO*)eventInfoBuffer;
+                RegisteredTraceEventParser.EVENT_PROPERTY_INFO* property = &eventInfo->EventPropertyInfoArray;
+                string[] names;
+
+                Assert.True(RegisteredTraceEventParser.TryReadTemplatePropertyNames(eventInfoBuffer, buffer.Length, out names));
+                Assert.Equal(new[] { "Field" }, names);
+
+                // A count that names the property itself.
+                property->Flags = RegisteredTraceEventParser.PROPERTY_FLAGS.ParamCount;
+                property->CountOrCountIndex = 0;
+                Assert.False(RegisteredTraceEventParser.TryReadTemplatePropertyNames(eventInfoBuffer, buffer.Length, out names));
+
+                // A length that names the property itself.
+                property->Flags = RegisteredTraceEventParser.PROPERTY_FLAGS.ParamLength;
+                property->LengthOrLengthIndex = 0;
+                Assert.False(RegisteredTraceEventParser.TryReadTemplatePropertyNames(eventInfoBuffer, buffer.Length, out names));
+
+                // A name outside the buffer.
+                property->Flags = 0;
+                property->NameOffset = buffer.Length + 2;
+                Assert.False(RegisteredTraceEventParser.TryReadTemplatePropertyNames(eventInfoBuffer, buffer.Length, out names));
+            }
+        }
+
+        /// <summary>
+        /// Test that IsXmlText, which GetManifestForRegisteredProvider uses to omit an event name or attributes string that
+        /// XmlWriter would throw on, rejects control characters and unpaired surrogates.
+        /// </summary>
+        [Fact]
+        public void IsXmlText_RejectsCharactersXmlDisallows()
+        {
+            Assert.True(RegisteredTraceEventParser.IsXmlText("FILE=AllocateIrpCtrlSup.c;LINE=342"));
+            Assert.True(RegisteredTraceEventParser.IsXmlText("Channel Initialization Failure 😀"));
+            Assert.False(RegisteredTraceEventParser.IsXmlText("User\u0001CrashLog"));
+            Assert.False(RegisteredTraceEventParser.IsXmlText("User\uD800CrashLog"));
         }
 
         [Fact]
