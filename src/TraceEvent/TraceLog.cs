@@ -839,6 +839,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             // is modified by this code as well as code in FlushRealTimeEvents.
             lock (realTimeQueue)
             {
+                universalConverter?.BeforeEvent(this, data);
                 // we delay things so we have a chance to match up stacks.
 
                 // if (!removeFromStream && data.Opcode != TraceEventOpcode.DataCollectionStart && data.ProcessID != 0 && data.ProviderGuid != ClrRundownTraceEventParser.ProviderGuid)
@@ -1037,6 +1038,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
             ThrowIfNotRunningOnDispatchThread();
 
+            universalConverter?.ClearRecentStacks();
             callStacks.Clear();
 
             // These map events to the indexes we just invalidated, so also need clearing.
@@ -1633,7 +1635,12 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     }
                 }
 
-                var moduleFile = processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC).LoadedModules.ImageLoadOrUnload(data, isLoad, fileName);
+                var imageProcess = processes.GetOrCreateProcess(data.ProcessID, data.TimeStampQPC);
+                TraceModuleFile moduleFile;
+                lock (UniversalMappingSyncRoot)
+                {
+                    moduleFile = imageProcess.LoadedModules.ImageLoadOrUnload(data, isLoad, fileName);
+                }
                 // TODO review:  is using the timestamp the best way to make the association
                 if (lastDbgData != null && data.TimeStampQPC == lastDbgData.TimeStampQPC)
                 {
@@ -1890,13 +1897,16 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         // Get the previous event on the same thread.
                         EventIndex eventIndex = pastEventInfo.GetEventIndex(prevEventIndex);
                         Debug.Assert(eventIndex != EventIndex.Invalid); // We don't delete CLR events and that is the only way eventIndexes can be invalid
-                        AddStackToEvent(eventIndex, callStackIndex);
+                        if (AddStackToEvent(eventIndex, callStackIndex))
+                        {
+                            universalConverter?.OnStackAddedToEvent(process, eventIndex, pastEventInfo.GetTimeStampQPC(prevEventIndex), callStackIndex);
+                        }
                         pastEventInfo.GetEventCounts(prevEventIndex).m_stackCount++;
                         return;
                     }
                 }
             };
-            rawEvents.Clr.ClrStackWalk += clrStackWalk;
+            rawEvents.Clr.ClrStackWalk += SynchronizeUniversalStackCallback(clrStackWalk);
 
             // Process stack trace from EventPipe trace
             Action<ClrThreadStackWalkTraceData> clrThreadStackWalk = delegate (ClrThreadStackWalkTraceData data)
@@ -1926,17 +1936,20 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
                 // Get the previous event and add stack
                 EventIndex eventIndex = pastEventInfo.GetEventIndex(prevEventIndex);
-                AddStackToEvent(eventIndex, callStackIndex);
+                if (AddStackToEvent(eventIndex, callStackIndex))
+                {
+                    universalConverter?.OnStackAddedToEvent(process, eventIndex, pastEventInfo.GetTimeStampQPC(prevEventIndex), callStackIndex);
+                }
                 pastEventInfo.GetEventCounts(prevEventIndex).m_stackCount++;
 
                 return;
             };
             var eventPipeParser = new SampleProfilerTraceEventParser(rawEvents);
-            eventPipeParser.ThreadStackWalk += clrThreadStackWalk;
+            eventPipeParser.ThreadStackWalk += SynchronizeUniversalStackCallback(clrThreadStackWalk);
 
             var clrPrivate = new ClrPrivateTraceEventParser(rawEvents);
-            clrPrivate.ClrStackWalk += clrStackWalk;
-            kernelParser.StackWalkStack += delegate (StackWalkStackTraceData data)
+            clrPrivate.ClrStackWalk += SynchronizeUniversalStackCallback(clrStackWalk);
+            kernelParser.StackWalkStack += SynchronizeUniversalStackCallback(delegate (StackWalkStackTraceData data)
             {
                 bookKeepingEvent = true;
                 if (processingDisabled)
@@ -1993,9 +2006,9 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         }
                     }
                 }
-            };
+            });
 
-            kernelParser.StackWalkStackKeyKernel += delegate (StackWalkRefTraceData data)
+            kernelParser.StackWalkStackKeyKernel += SynchronizeUniversalStackCallback(delegate (StackWalkRefTraceData data)
             {
                 bookKeepingEvent = true;
                 if (processingDisabled)
@@ -2015,9 +2028,9 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         stackInfo.AddEntryToThread(ref thread.lastEntryIntoKernel);    // If not done remember to complete it
                     }
                 }
-            };
+            });
 
-            kernelParser.StackWalkStackKeyUser += delegate (StackWalkRefTraceData data)
+            kernelParser.StackWalkStackKeyUser += SynchronizeUniversalStackCallback(delegate (StackWalkRefTraceData data)
             {
                 bookKeepingEvent = true;
                 if (processingDisabled)
@@ -2036,14 +2049,14 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         stackInfo.LogUserStackFragment(data.StackKey, this);
                     }
                 }
-            };
+            });
 
             // Matches Delete and Rundown events;
-            kernelParser.AddCallbackForEvents<StackWalkDefTraceData>(delegate (StackWalkDefTraceData data)
+            kernelParser.AddCallbackForEvents<StackWalkDefTraceData>(SynchronizeUniversalStackCallback(delegate (StackWalkDefTraceData data)
             {
                 bookKeepingEvent = true;
                 LogStackDefinition(data);
-            });
+            }));
 
             // The following 3 callbacks for a small state machine to determine whether the process
             // is running server GC and what the server GC threads are.
@@ -2420,6 +2433,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
                 lastQPCEventTime = data.TimeStampQPC;
 
+                universalConverter?.BeforeEvent(this, data);
+
                 // Update the counts
                 var countForEvent = stats.GetEventCounts(data);
                 countForEvent.m_count++;
@@ -2623,7 +2638,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 foreach (var module in process.LoadedModules)
                 {
                     // We did not unload the module
-                    if (module.unloadTimeQPC == long.MaxValue && module.ImageBase != 0)
+                    if (module.unloadTimeQPC == long.MaxValue && module.ImageBase != 0 &&
+                        !process.LoadedModules.IsUniversalModule(module))
                     {
                         // simulate a module unload, and resolve all code addresses in the module's range.
                         CodeAddresses.ForAllUnresolvedCodeAddressesInRange(process, module.ImageBase, module.ModuleFile.ImageSize, false, delegate (ref TraceCodeAddresses.CodeAddressInfo info)
@@ -2636,6 +2652,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         module.unloadTimeQPC = sessionEndTimeQPC;
                     }
                 }
+                process.LoadedModules.EndUniversalMappingsAtSessionEnd(sessionEndTimeQPC);
 
                 if (process.endTimeQPC > sessionEndTimeQPC)
                 {
@@ -2779,7 +2796,23 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 eventsToCodeAddresses[eventsToCodeAddresses.Count - 1].EventIndex <= (EventIndex)eventCount);
 
             eventsToCodeAddresses.Add(new EventsToCodeAddressIndex(MaxEventIndex, address, codeAddressIndex));
+            universalConverter?.OnEventAddressAdded(codeAddresses.ProcessForAddress(process, address), data.TimeStampQPC, eventsToCodeAddresses.Count - 1);
             return true;
+        }
+
+        private Action<T> SynchronizeUniversalStackCallback<T>(Action<T> callback)
+        {
+            if (!IsRealTime)
+            {
+                return callback;
+            }
+            return data =>
+            {
+                lock (UniversalMappingSyncRoot)
+                {
+                    callback(data);
+                }
+            };
         }
 
         /// <summary>
@@ -2874,7 +2907,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     TraceProcess process = Processes.GetOrCreateProcess(stackEvent.ProcessID, stackEvent.TimeStampQPC);
                     TraceThread thread = Threads.GetOrCreateThread(stackEvent.ThreadID, stackEvent.TimeStampQPC, process);
 
-                    stackInfo = AllocateIncompleteStack(eventIndex, thread, pastEventInfo.GetBlockingEventIndex(pastEventIndex));
+                    stackInfo = AllocateIncompleteStack(eventIndex, thread, pastEventInfo.GetBlockingEventIndex(pastEventIndex), eventTimeStampQPC);
                     pastEventInfo.SetEventStackInfo(pastEventIndex, stackInfo);     // Remember that we have info about this event.
                     pastEventInfo.GetEventCounts(pastEventIndex).m_stackCount++;
                 }
@@ -3026,7 +3059,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         var nextStackInfo = stackInfo.NextEventWithUserKey;
                         stackInfo.NextEventWithUserKey = null;
 
-                        stackInfo.LogUserStackFragment(callStack, this);
+                        // This definition was interned for this event, unlike shared exit-from-kernel fragments.
+                        stackInfo.LogUserStackFragment(callStack, this, trackPendingUser: true);
                         stackInfo = nextStackInfo;
                     }
                 }
@@ -3037,7 +3071,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             }
         }
 
-        private IncompleteStack AllocateIncompleteStack(EventIndex eventIndex, TraceThread thread, EventIndex blockingEventIndex)
+        private IncompleteStack AllocateIncompleteStack(EventIndex eventIndex, TraceThread thread, EventIndex blockingEventIndex, long eventTimeStampQPC)
         {
             Debug.Assert(eventIndex != EventIndex.Invalid);
             var ret = freeEventStackInfos;
@@ -3050,7 +3084,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 freeEventStackInfos = ret.NextEventWithKernelKey;
                 ret.Clear();
             }
-            ret.Initialize(eventIndex, thread, blockingEventIndex);
+            ret.Initialize(eventIndex, thread, blockingEventIndex, eventTimeStampQPC);
             return ret;
         }
         private void FreeIncompleteStack(IncompleteStack toFree)
@@ -3096,13 +3130,15 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             /// <summary>
             /// Clear all entries that can potentially change every time.
             /// </summary>
-            public void Initialize(EventIndex eventIndex, TraceThread thread, EventIndex blockingEventIndex)
+            public void Initialize(EventIndex eventIndex, TraceThread thread, EventIndex blockingEventIndex, long eventTimeStampQPC)
             {
                 Debug.Assert(IsDead);
                 UserModeStackIndex = CallStackIndex.Invalid;
+                HasEmittedStack = false;
                 EventIndex = eventIndex;
                 Thread = thread;
                 BlockingEventIndex = blockingEventIndex;
+                EventTimeStampQPC = eventTimeStampQPC;
                 UserModeTimeStampQPC = UseEventTimeStampQPC;
                 Debug.Assert(PrevKernelEventOnSameThread == null);
                 Debug.Assert(!WaitingToLeaveKernel);
@@ -3132,6 +3168,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
                     KernelStackFrames.Add(eventLog.CallStacks.CodeAddresses.GetOrCreateCodeAddressIndex(Thread.Process, address));
                 }
+                eventLog.universalConverter?.OnIncompleteStackFragment(eventLog, this);
 
                 // Optimization: because process 0 and 4 never have user mode stacks, don't wait around waiting for
                 // the user mode part, so mark it as complete and ready to go.
@@ -3187,11 +3224,15 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             /// <summary>
             ///
             /// </summary>
-            public void LogUserStackFragment(CallStackIndex userModeStackIndex, TraceLog eventLog)
+            public void LogUserStackFragment(CallStackIndex userModeStackIndex, TraceLog eventLog, bool trackPendingUser = false)
             {
                 Debug.Assert(!IsDead);
                 //Debug.Assert(UserModeStackIndex == CallStackIndex.Invalid);
                 UserModeStackIndex = userModeStackIndex;
+                if (trackPendingUser && KernelModeStackKey != 0 && KernelStackFrames.Count == 0)
+                {
+                    eventLog.universalConverter?.OnIncompleteStackFragment(eventLog, this, userFragment: true);
+                }
                 bool emitted = EmitStackForEventIfReady(eventLog);
                 //Debug.Assert((emitted && IsDead) || KernelModeStackKey != 0);   // Only not having the kernel stack def can be left
             }
@@ -3243,6 +3284,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     // if we have a kernel stack or there is no kernel stack, then we can emit it
                     if (hasKernelStack || KernelModeStackKey == 0)
                     {
+                        HasEmittedStack = true;
 
                         // If the userModeStack is negative, that means it represents a thread (since we know it can't be
                         // Invalid (which is also negative).   This means the ENTIRE stack is just the thread, which means
@@ -3252,10 +3294,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         if (UserModeStackIndex >= 0)
                         {
                             // Failsafe if the assert fails, drop the stack since it is just the thread and process anyway.
-                            eventLog.AddStackToEvent(EventIndex, UserModeStackIndex, UserModeTimeStampQPC);
-                            if (BlockingEventIndex != Tracing.EventIndex.Invalid)
+                            if (eventLog.AddStackToEvent(EventIndex, UserModeStackIndex, UserModeTimeStampQPC))
                             {
-                                eventLog.cswitchBlockingEventsToStacks.Add(new EventsToStackIndex(BlockingEventIndex, UserModeStackIndex));
+                                eventLog.universalConverter?.OnStackAddedToEvent(Thread.Process, EventIndex, EventTimeStampQPC, UserModeStackIndex, BlockingEventIndex);
+                                if (BlockingEventIndex != Tracing.EventIndex.Invalid)
+                                {
+                                    eventLog.cswitchBlockingEventsToStacks.Add(new EventsToStackIndex(BlockingEventIndex, UserModeStackIndex));
+                                }
                             }
 
                             // Trace.WriteLine("Writing Stack " + UserModeStackIndex + " for Event " + EventIndex);
@@ -3306,9 +3351,29 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             /// returns true if the IncompleteStack is dead (just waiting to be reused).
             /// </summary>
             internal bool IsDead { get { return Thread == null; } }
+            internal void ReplaceTakenKernelFrames(TraceLog log, TraceProcess owner, HashSet<CodeAddressIndex> taken)
+            {
+                for (int i = 0; i < KernelStackFrames.Count; i++)
+                {
+                    if (taken.Contains(KernelStackFrames[i]))
+                    {
+                        KernelStackFrames[i] = log.CodeAddresses.ReplaceTakenCodeAddressIndex(owner, KernelStackFrames[i]);
+                    }
+                }
+            }
+
+            internal void ReplaceTakenUserFrames(TraceLog log, TraceProcess owner, HashSet<CodeAddressIndex> taken)
+            {
+                if (UserModeStackIndex >= 0)
+                {
+                    UserModeStackIndex = log.CallStacks.ReplaceTakenCodeAddresses(UserModeStackIndex, owner, taken);
+                }
+            }
 
             // Stuff about the event itself.
             internal EventIndex EventIndex { get; private set; } // We remember the event index for this stack mostly so we can know when this entry is
+            internal long EventTimeStampQPC { get; private set; }
+            internal bool HasEmittedStack { get; private set; }
 
             /// <summary>
             /// We track the stacks for when CSwitches block, this is the CSWITCH event where that blocking happened.
@@ -3333,7 +3398,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
             // If the kernel data comes in before the user stack (a common case), we can't create a stack index
             // (because we don't know the thread-end of the stack), so we simply remember it.
-            private GrowableArray<CodeAddressIndex> KernelStackFrames;
+            internal GrowableArray<CodeAddressIndex> KernelStackFrames;
 
             // Only cross-event borrowing sets a source QPC; compressed-key resolution must retain it.
             internal long UserModeTimeStampQPC;
@@ -3467,7 +3532,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                     {
                         // If this is a kernel event, we have to defer making the stack (it is incomplete).
                         // Make a new IncompleteStack to track that (unlike other stack events we don't need to go looking for it.
-                        IncompleteStack stackInfo = AllocateIncompleteStack(eventIndex, thread, EventIndex.Invalid);    // Blocking stack can be invalid because CSWitches don't use this path.
+                        IncompleteStack stackInfo = AllocateIncompleteStack(eventIndex, thread, EventIndex.Invalid, data.TimeStampQPC);    // Blocking stack can be invalid because CSWitches don't use this path.
                         Debug.Assert(!(data is CSwitchTraceData));        // CSwtiches don't use this form of call stacks.  When they do set setackInfo.IsCSwitch.
 
                         // Remember the kernel frames
@@ -3504,7 +3569,10 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
                             // Note that we don't interfere with the splicing of kernel and user mode stacks because we do
                             // see user mode stacks delayed and have a new style user mode stack spliced in.
-                            AddStackToEvent(eventIndex, callStackIndex);
+                            if (AddStackToEvent(eventIndex, callStackIndex))
+                            {
+                                universalConverter?.OnStackAddedToEvent(thread.Process, eventIndex, data.TimeStampQPC, callStackIndex);
+                            }
                             if (countForEvent != null)
                             {
                                 countForEvent.m_stackCount++;   // Update stack counts
@@ -4669,6 +4737,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             public void SetHasStack(PastEventInfoIndex index) { pastEventInfo[(int)index].hasAStack = true; }
             public int GetThreadID(PastEventInfoIndex index) { return pastEventInfo[(int)index].ThreadID; }
             public EventIndex GetEventIndex(PastEventInfoIndex index) { return pastEventInfo[(int)index].EventIndex; }
+            public long GetTimeStampQPC(PastEventInfoIndex index) { return pastEventInfo[(int)index].QPCTime; }
             public EventIndex GetBlockingEventIndex(PastEventInfoIndex index) { return pastEventInfo[(int)index].BlockingEventIndex; }
             public TraceEventCounts GetEventCounts(PastEventInfoIndex index) { return pastEventInfo[(int)index].CountForEvent; }
             public IncompleteStack GetEventStackInfo(PastEventInfoIndex index)
@@ -4736,7 +4805,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// <summary>
         /// Add a new entry that associates the stack 'stackIndex' with the event with index 'eventIndex'
         /// </summary>
-        internal void AddStackToEvent(EventIndex eventIndex, CallStackIndex stackIndex, long userModeTimeStampQPC = UseEventTimeStampQPC)
+        internal bool AddStackToEvent(EventIndex eventIndex, CallStackIndex stackIndex, long userModeTimeStampQPC = UseEventTimeStampQPC)
         {
             int whereToInsertIndex = eventsToStacks.Count;
             if (IsRealTime)
@@ -4753,7 +4822,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                         if (prevIndex == eventIndex)
                         {
                             DebugWarn(true, "Warning, two stacks given to the same event with ID " + eventIndex + " discarding the second one", null);
-                            return;
+                            return false;
                         }
                         whereToInsertIndex++;   // insert after this index is bigger than the element compared.
                         break;
@@ -4784,6 +4853,61 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             if (userModeTimeStampQPC != UseEventTimeStampQPC)
             {
                 AddStackUserModeTimeStampQPC(eventIndex, userModeTimeStampQPC);
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Changes the stack associated with 'eventIndex' (previously set by AddStackToEvent) to 'stackIndex'.
+        /// This is intended for recent events, so the search starts at the end.
+        /// </summary>
+        internal bool ReplaceStackForEvent(EventIndex eventIndex, EventIndex blockingEventIndex, CallStackIndex previousStackIndex, CallStackIndex stackIndex)
+        {
+            bool replaced = false;
+            for (int i = eventsToStacks.Count - 1; 0 <= i; --i)
+            {
+                if (eventsToStacks[i].EventIndex == eventIndex && eventsToStacks[i].CallStackIndex == previousStackIndex)
+                {
+                    eventsToStacks[i] = new EventsToStackIndex(eventIndex, stackIndex);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (replaced && blockingEventIndex != EventIndex.Invalid)
+            {
+                for (int i = cswitchBlockingEventsToStacks.Count - 1; 0 <= i; --i)
+                {
+                    if (cswitchBlockingEventsToStacks[i].EventIndex == blockingEventIndex &&
+                        cswitchBlockingEventsToStacks[i].CallStackIndex == previousStackIndex)
+                    {
+                        cswitchBlockingEventsToStacks[i] = new EventsToStackIndex(blockingEventIndex, stackIndex);
+                        break;
+                    }
+                }
+            }
+            // Not found: in real time sessions the table is periodically flushed, in which case there is nothing to update.
+            return replaced;
+        }
+
+        internal bool HasStackForEvent(EventIndex eventIndex, CallStackIndex stackIndex)
+        {
+            for (int i = eventsToStacks.Count - 1; i >= 0; --i)
+            {
+                if (eventsToStacks[i].EventIndex == eventIndex && eventsToStacks[i].CallStackIndex == stackIndex)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal void ReplaceEventCodeAddress(int index, TraceProcess process, HashSet<CodeAddressIndex> taken)
+        {
+            var entry = eventsToCodeAddresses[index];
+            if (taken.Contains(entry.CodeAddressIndex))
+            {
+                entry.CodeAddressIndex = codeAddresses.ReplaceTakenCodeAddressIndex(process, entry.CodeAddressIndex);
+                eventsToCodeAddresses[index] = entry;
             }
         }
 
@@ -4869,6 +4993,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         internal TraceLogOptions options;
         internal bool registeringStandardParsers;                   // Are we registering
         internal NettraceUniversalConverter universalConverter;
+        internal object UniversalMappingSyncRoot => (object)realTimeQueue ?? universalMappingSyncRoot;
+        private readonly object universalMappingSyncRoot = new object();
 
         // Used for Real Time
         private struct QueueEntry
@@ -6823,6 +6949,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         internal TraceThread GetOrCreateThread(int threadID, long timeQPC, TraceProcess process, bool isThreadCreateEvent = false)
         {
             TraceThread retThread = GetThread(threadID, timeQPC);
+            bool inferredReuse = false;
 
             // ThreadIDs are machine wide, however, they are also reused. Thus GetThread CAN give you an OLD thread IF
             // we are missing thread Death and creation events (thus silently it gets reused on another process). This
@@ -6832,9 +6959,10 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             // the current event. If not, we assume that there were silent thread deaths and creations and simply create
             // a new TraceThread. Note that this problem mostly goes away when we have just a single circular buffer since
             // we won't lose the Thread death and creation events.
-            if (process != null && process.ProcessID != -1 && retThread != null && retThread.process.ProcessID != -1 && process.ProcessID != retThread.process.ProcessID)
+            if (process != null && process.ProcessID != -1 && retThread != null && retThread.process.ProcessID != -1 && process != retThread.process)
             {
                 retThread = null;
+                inferredReuse = true;
             }
 
             if (retThread == null || isThreadCreateEvent)
@@ -6847,7 +6975,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 retThread = new TraceThread(threadID, process, (ThreadIndex)threads.Count);
-                if (isThreadCreateEvent)
+                if (isThreadCreateEvent || inferredReuse)
                 {
                     retThread.startTimeQPC = timeQPC;
                 }
@@ -7161,7 +7289,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
     /// TraceLoadedModules represents the collection of modules (loaded DLLs or EXEs) in a
     /// particular process.
     /// </summary>
-    public sealed class TraceLoadedModules : IEnumerable<TraceLoadedModule>, IFastSerializable
+    public sealed class TraceLoadedModules : IEnumerable<TraceLoadedModule>, IFastSerializable, IFastSerializableVersion
     {
         /// <summary>
         /// The process in which this Module is loaded.
@@ -7176,8 +7304,19 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         public TraceLoadedModule GetModuleContainingAddress(Address address, double timeRelativeMSec)
         {
+            long timeQPC = process.Log.RelativeMSecToQPC(timeRelativeMSec);
+            if (universalMappings != null && timeRelativeMSec <= process.EndTimeRelativeMsec)
+            {
+                for (int i = universalMappings.Count - 1; i >= 0; --i)
+                {
+                    if (universalMappings[i].Contains(address, timeRelativeMSec, process.Log))
+                    {
+                        return universalMappings[i].Module;
+                    }
+                }
+            }
             int index;
-            TraceLoadedModule module = FindModuleAndIndexContainingAddress(address, process.Log.RelativeMSecToQPC(timeRelativeMSec), out index);
+            TraceLoadedModule module = FindModuleAndIndexContainingAddress(address, timeQPC, out index, true);
             return module;
         }
 
@@ -7191,13 +7330,27 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         }
 
         /// <summary>
-        /// Returns the first module record of the requested kind matching the case-insensitive file path
+        /// Returns a module record of the requested kind matching the case-insensitive file path
         /// that is loaded at the given time, or null if none matches. The load time is inclusive and the
         /// unload time is exclusive.
         /// </summary>
         public TraceLoadedModule GetLoadedModule(string fileName, double timeRelativeMSec, TraceLoadedModuleKind moduleKind)
         {
-            return GetLoadedModule(fileName, process.Log.RelativeMSecToQPC(timeRelativeMSec), moduleKind);
+            ValidateModuleKind(moduleKind);
+            if (universalMappings != null && timeRelativeMSec <= process.EndTimeRelativeMsec)
+            {
+                for (int i = universalMappings.Count - 1; i >= 0; --i)
+                {
+                    var mapping = universalMappings[i];
+                    var module = GetUniversalModuleOfKind(mapping, moduleKind);
+                    if (module != null && string.Equals(module.FilePath, fileName, StringComparison.OrdinalIgnoreCase) &&
+                        mapping.IsLive(timeRelativeMSec, process.Log))
+                    {
+                        return module;
+                    }
+                }
+            }
+            return GetLegacyLoadedModule(fileName, process.Log.RelativeMSecToQPC(timeRelativeMSec), moduleKind);
         }
 
         /// <summary>
@@ -7205,6 +7358,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         public override string ToString()
         {
+            MaterializeUniversalModules();
             StringBuilder sb = new StringBuilder();
             sb.Append("<TraceLoadedModules Count=").Append(XmlUtilities.XmlQuote(modules.Count)).AppendLine(">");
             foreach (TraceLoadedModule module in this)
@@ -7223,6 +7377,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         public IEnumerator<TraceLoadedModule> GetEnumerator()
         {
+            MaterializeUniversalModules();
             for (int i = 0; i < modules.Count; i++)
             {
                 yield return modules[i];
@@ -7238,11 +7393,35 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         }
 
         /// <summary>
-        /// Returns the first module record of the requested kind matching the case-insensitive file path
+        /// Returns a module record of the requested kind matching the case-insensitive file path
         /// that is loaded at the given QPC time, or null if none matches. The load time is inclusive and
         /// the unload time is exclusive.
         /// </summary>
         internal TraceLoadedModule GetLoadedModule(string fileName, long timeQPC, TraceLoadedModuleKind moduleKind)
+        {
+            ValidateModuleKind(moduleKind);
+            var legacy = GetLegacyLoadedModule(fileName, timeQPC, moduleKind);
+            if (legacy != null || universalMappings == null || timeQPC > process.endTimeQPC)
+            {
+                return legacy;
+            }
+            for (int i = universalMappings.Count - 1; i >= 0; --i)
+            {
+                var mapping = universalMappings[i];
+                var module = GetUniversalModuleOfKind(mapping, moduleKind);
+                if (module != null && string.Equals(module.FilePath, fileName, StringComparison.OrdinalIgnoreCase) &&
+                    mapping.IsLive(timeQPC))
+                {
+                    return module;
+                }
+            }
+            return null;
+        }
+
+        private static TraceLoadedModule GetUniversalModuleOfKind(UniversalMappingLifetime mapping, TraceLoadedModuleKind moduleKind) =>
+            moduleKind == TraceLoadedModuleKind.Managed ? mapping.ManagedModule : mapping.Module;
+
+        private static void ValidateModuleKind(TraceLoadedModuleKind moduleKind)
         {
             if (moduleKind != TraceLoadedModuleKind.Any &&
                 moduleKind != TraceLoadedModuleKind.Native &&
@@ -7250,11 +7429,14 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             {
                 throw new ArgumentOutOfRangeException(nameof(moduleKind));
             }
+        }
 
+        private TraceLoadedModule GetLegacyLoadedModule(string fileName, long timeQPC, TraceLoadedModuleKind moduleKind)
+        {
             for (int i = 0; i < modules.Count; i++)
             {
                 TraceLoadedModule module = modules[i];
-                if (!IsModuleKind(module, moduleKind))
+                if (IsUniversalModule(module) || !IsModuleKind(module, moduleKind))
                 {
                     continue;
                 }
@@ -7290,7 +7472,21 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 dataFileName = data.FileName;
             }
 
-            TraceLoadedModule module = FindModuleAndIndexContainingAddress(data.ImageBase, data.TimeStampQPC, out index);
+            if (isLoad && data.Opcode != TraceEventOpcode.DataCollectionStart && data.ImageSize != 0)
+            {
+                ulong imageSize = (uint)data.ImageSize;
+                ulong end = imageSize - 1 > ulong.MaxValue - data.ImageBase
+                    ? ulong.MaxValue : data.ImageBase + imageSize - 1;
+                process.Log.universalConverter?.OnNativeModuleLoad(process.Log, process, data.ImageBase, end, data.TimeStampQPC);
+            }
+            else if (!isLoad && data.ImageSize != 0)
+            {
+                ulong imageSize = (uint)data.ImageSize;
+                ulong end = imageSize - 1 > ulong.MaxValue - data.ImageBase
+                    ? ulong.MaxValue : data.ImageBase + imageSize - 1;
+                process.Log.universalConverter?.OnNativeModuleUnload(process.Log, process, data.ImageBase, end);
+            }
+            TraceLoadedModule module = FindModuleAndIndexContainingAddress(data.ImageBase, data.TimeStampQPC, out index, true);
             if (module == null)
             {
                 // We need to make a new module
@@ -7345,6 +7541,13 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 if (data.Opcode == TraceEventOpcode.DataCollectionStart)
                 {
                     module.loadTimeQPC = process.Log.sessionStartTimeQPC;
+                    if (data.ImageSize != 0)
+                    {
+                        ulong imageSize = (uint)data.ImageSize;
+                        ulong end = imageSize - 1 > ulong.MaxValue - data.ImageBase
+                            ? ulong.MaxValue : data.ImageBase + imageSize - 1;
+                        process.Log.universalConverter?.OnNativeModuleRundown(process.Log, process, data.ImageBase, end, moduleFile);
+                    }
                 }
             }
             else
@@ -7372,7 +7575,10 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 Process.Log.CodeAddresses.ForAllUnresolvedCodeAddressesInRange(process, data.ImageBase, data.ImageSize, false,
                     delegate (ref Microsoft.Diagnostics.Tracing.Etlx.TraceCodeAddresses.CodeAddressInfo info)
                     {
-                        info.SetModuleFileIndex(moduleFile);
+                        if (!(process.Log.universalConverter?.HasLiveMapping(process, info.Address) ?? false))
+                        {
+                            info.SetModuleFileIndex(moduleFile);
+                        }
                     });
             }
             CheckClassInvarients();
@@ -7487,13 +7693,23 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         internal TraceModuleFile UniversalMapping(string fileName, Address startAddress, Address endAddress, long timeStampQPC, ProcessMappingMetadataTraceData metadata)
         {
+            return UniversalMapping(fileName, startAddress, endAddress, timeStampQPC, metadata, false, out _, out _);
+        }
+
+        internal TraceModuleFile UniversalMapping(string fileName, Address startAddress, Address endAddress, long timeStampQPC,
+            ProcessMappingMetadataTraceData metadata, bool forceNew, out TraceLoadedModule loadedModule, out TraceManagedModule managedModule,
+            ulong metadataId = 0)
+        {
             int index;
 
             // A loaded and managed modules depend on a module file, so get or create one.
             // The key is the file name.  For jitted code on Linux, this will be a memfd with a static name, which is OK
             // because this path will use the StartAddress to ensure that we get the right one.
-            TraceModuleFile moduleFile = process.Log.ModuleFiles.GetOrCreateModuleFile(fileName, startAddress);
-            long newImageSize = (long)(endAddress - startAddress);
+            TraceModuleFile moduleFile = forceNew
+                ? process.Log.ModuleFiles.GetOrCreateUniversalModuleFile(fileName, startAddress, metadataId)
+                : process.Log.ModuleFiles.GetOrCreateModuleFile(fileName, startAddress);
+            ulong extent = endAddress - startAddress;
+            long newImageSize = forceNew ? (extent >= long.MaxValue ? long.MaxValue : (long)extent + 1) : (long)extent;
             
             // New mappings will have an imageSize of 0 and will get set.
             // Existing mappings that have the same StartAddress but increase in length will get updated here.
@@ -7502,27 +7718,40 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 moduleFile.imageSize = newImageSize;
             }
 
-            // The loaded module is looked up by StartAddress and time to ensure that we don't use a module that hasn't been loaded yet.
-            // If the StartAddress or size don't match, then create a new one.  This handles overlapping cases.
-            TraceLoadedModule loadedModule = FindModuleAndIndexContainingAddress(startAddress, timeStampQPC, out index);
-            if (loadedModule == null || loadedModule.ImageBase != startAddress || loadedModule.ModuleFile.imageSize != newImageSize)
+            if (forceNew)
             {
-                // The module file is what is used when looking up the module for an arbitrary address, so it must save both the start address and image size.
+                // Universal generations never reuse module records. Defer sorting until a legacy
+                // lookup, enumeration, or serialization needs the combined module list.
                 loadedModule = new TraceLoadedModule(process, moduleFile, startAddress);
-
-                // Set the timestamp from the mapping data
                 loadedModule.loadTimeQPC = timeStampQPC;
-
-                InsertAndSetOverlap(index + 1, loadedModule);
-            }
-
-            // Get or create a managed module.  This module is the container for dynamic symbols.
-            TraceManagedModule managedModule = FindManagedModuleAndIndex((long)startAddress, timeStampQPC, out index);
-            if (managedModule == null)
-            {
                 managedModule = new TraceManagedModule(process, moduleFile, (long)startAddress);
                 managedModule.loadTimeQPC = timeStampQPC;
-                modules.Insert(index + 1, managedModule);
+                if (pendingUniversalModules == null)
+                {
+                    pendingUniversalModules = new List<TraceLoadedModule>();
+                }
+                pendingUniversalModules.Add(loadedModule);
+                pendingUniversalModules.Add(managedModule);
+            }
+            else
+            {
+                // Look up by address and time before deciding whether a new module is needed.
+                loadedModule = FindModuleAndIndexContainingAddress(startAddress, timeStampQPC, out index);
+                if (loadedModule == null || loadedModule.ImageBase != startAddress || loadedModule.ModuleFile.imageSize != newImageSize ||
+                    (fileName != null && loadedModule.ModuleFile != moduleFile))
+                {
+                    loadedModule = new TraceLoadedModule(process, moduleFile, startAddress);
+                    loadedModule.loadTimeQPC = timeStampQPC;
+                    InsertAndSetOverlap(index + 1, loadedModule);
+                }
+
+                managedModule = FindManagedModuleAndIndex((long)startAddress, timeStampQPC, out index);
+                if (managedModule == null)
+                {
+                    managedModule = new TraceManagedModule(process, moduleFile, (long)startAddress);
+                    managedModule.loadTimeQPC = timeStampQPC;
+                    modules.Insert(index + 1, managedModule);
+                }
             }
 
             process.anyModuleLoaded = true;
@@ -7604,6 +7833,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         private TraceManagedModule FindManagedModuleAndIndex(long moduleID, long timeQPC, out int index)
         {
+            MaterializeUniversalModules();
             modules.BinarySearch((ulong)moduleID, out index, compareByKey);
             // Index now points at the last place where module.key <= moduleId;
             // Search backwards from where for a module that is loaded and in range.
@@ -7616,6 +7846,11 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 Debug.Assert(candidateModule.key == (ulong)moduleID);
+                if (IsUniversalModule(candidateModule))
+                {
+                    --index;
+                    continue;
+                }
 
                 // We keep managed modules after unmanaged modules
                 TraceManagedModule managedModule = candidateModule as TraceManagedModule;
@@ -7646,6 +7881,55 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         internal TraceLoadedModule FindModuleAndIndexContainingAddress(Address address, long timeQPC, out int index)
         {
+            return FindModuleAndIndexContainingAddress(address, timeQPC, out index, false);
+        }
+
+        internal TraceLoadedModule GetLegacyModuleContainingAddress(Address address, long timeQPC) =>
+            FindModuleAndIndexContainingAddress(address, timeQPC, out _, true);
+
+        internal bool HasEverLoadedLegacyModuleContainingAddress(Address address)
+        {
+            modules.BinarySearch((ulong)address, out int index, compareByKey);
+            while (index >= 0)
+            {
+                TraceLoadedModule module = modules[index--];
+                if (!(module is TraceManagedModule) && !IsUniversalModule(module) &&
+                    module.key == module.ImageBase)
+                {
+                    ulong imageSize = (uint)module.ModuleFile.ImageSize;
+                    if (module.ImageBase <= address && address - module.ImageBase < imageSize)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        internal TraceLoadedModule GetLiveModuleContainingAddress(Address address)
+        {
+            if (universalMappings != null && process.endTimeQPC == long.MaxValue)
+            {
+                for (int i = universalMappings.Count - 1; i >= 0; --i)
+                {
+                    if (universalMappings[i].Contains(address, long.MaxValue - 1))
+                    {
+                        return universalMappings[i].Module;
+                    }
+                }
+            }
+            return FindModuleAndIndexContainingAddress(address, long.MaxValue - 1, out _, true);
+        }
+
+        internal bool IsUniversalModule(TraceLoadedModule module) =>
+            universalModuleRecords != null && universalModuleRecords.Contains(module);
+
+        private TraceLoadedModule FindModuleAndIndexContainingAddress(Address address, long timeQPC, out int index, bool excludeUniversal)
+        {
+            if (!excludeUniversal)
+            {
+                MaterializeUniversalModules();
+            }
             modules.BinarySearch((ulong)address, out index, compareByKey);
             // Index now points at the last place where module.ImageBase <= address;
             // Search backwards from where for a module that is loaded and in range.
@@ -7653,6 +7937,11 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             while (candidateIndex >= 0)
             {
                 TraceLoadedModule canidateModule = modules[candidateIndex];
+                if (excludeUniversal && universalModuleRecords != null && universalModuleRecords.Contains(canidateModule))
+                {
+                    --candidateIndex;
+                    continue;
+                }
                 // The table contains both native modules (where the key is the image base) and managed (where it is the ModuleID)
                 // We only care about the native case.
                 if (canidateModule.key == canidateModule.ImageBase)
@@ -7709,6 +7998,54 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
             // I should not have to look at entries further away
         }
+
+        private void MaterializeUniversalModules()
+        {
+            if (pendingUniversalModules == null || pendingUniversalModules.Count == 0)
+            {
+                return;
+            }
+
+            var sorted = new List<(TraceLoadedModule Module, int Order)>(modules.Count + pendingUniversalModules.Count);
+            for (int i = 0; i < modules.Count; i++)
+            {
+                sorted.Add((modules[i], sorted.Count));
+            }
+            foreach (var module in pendingUniversalModules)
+            {
+                sorted.Add((module, sorted.Count));
+            }
+            sorted.Sort((left, right) =>
+            {
+                int comparison = left.Module.key.CompareTo(right.Module.key);
+                if (comparison == 0)
+                {
+                    comparison = (left.Module is TraceManagedModule).CompareTo(right.Module is TraceManagedModule);
+                }
+                return comparison != 0 ? comparison : left.Order.CompareTo(right.Order);
+            });
+
+            var combined = new GrowableArray<TraceLoadedModule>(sorted.Count);
+            ulong furthestImageEnd = 0;
+            foreach (var entry in sorted)
+            {
+                var module = entry.Module;
+                if (module.key == (ulong)module.ImageBase)
+                {
+                    if (furthestImageEnd > (ulong)module.ImageBase)
+                    {
+                        module.overlaps = true;
+                    }
+                    ulong imageSize = (ulong)module.ModuleFile.ImageSize;
+                    ulong imageEnd = imageSize > ulong.MaxValue - (ulong)module.ImageBase
+                        ? ulong.MaxValue : (ulong)module.ImageBase + imageSize;
+                    furthestImageEnd = Math.Max(furthestImageEnd, imageEnd);
+                }
+                combined.Add(module);
+            }
+            modules = combined;
+            pendingUniversalModules = null;
+        }
         internal static readonly Func<ulong, TraceLoadedModule, int> compareByKey = delegate (ulong x, TraceLoadedModule y)
         {
             if (x > y.key)
@@ -7754,8 +8091,195 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         {
             this.process = process;
         }
+
+        // Version 1 appends a tagged Universal mapping timeline to the original module list.
+        int IFastSerializableVersion.Version => 1;
+        int IFastSerializableVersion.MinimumVersionCanRead => 0;
+        int IFastSerializableVersion.MinimumReaderVersion => 0;
+
+        internal UniversalMappingLifetime RecordUniversalMapping(Address start, Address end, long timeQPC,
+            TraceLoadedModule module, TraceManagedModule managedModule)
+        {
+            if (universalMappings == null)
+            {
+                universalMappings = new List<UniversalMappingLifetime>();
+            }
+            var mapping = new UniversalMappingLifetime(module, managedModule);
+            if (start <= end)
+            {
+                mapping.AddSegment(new UniversalMappingSegment(start, end, timeQPC, long.MaxValue, false));
+            }
+            universalMappings.Add(mapping);
+            RememberUniversalModule(module);
+            RememberUniversalModule(managedModule);
+            return mapping;
+        }
+
+        internal void RememberUniversalModule(TraceLoadedModule module)
+        {
+            if (module != null)
+            {
+                module.ModuleFile.isUniversal = true;
+                if (universalModuleRecords == null)
+                {
+                    universalModuleRecords = new HashSet<TraceLoadedModule>();
+                }
+                universalModuleRecords.Add(module);
+            }
+        }
+
+        internal void EndUniversalMappingsAtSessionEnd(long timeQPC)
+        {
+            if (universalMappings != null)
+            {
+                foreach (var mapping in universalMappings)
+                {
+                    mapping.Unload(0, ulong.MaxValue, timeQPC, afterSamples: true);
+                }
+            }
+        }
+
+        internal sealed class UniversalMappingLifetime
+        {
+            internal UniversalMappingLifetime(TraceLoadedModule module, TraceManagedModule managedModule)
+            {
+                Module = module;
+                ManagedModule = managedModule;
+            }
+
+            internal bool Contains(Address address, long timeQPC)
+            {
+                foreach (var segment in Segments)
+                {
+                    if (segment.Start <= address && address <= segment.End && segment.IsLive(timeQPC))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            internal bool IsLive(long timeQPC)
+            {
+                foreach (var segment in Segments)
+                {
+                    if (segment.IsLive(timeQPC))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            internal bool Contains(Address address, double timeRelativeMSec, TraceLog log)
+            {
+                foreach (var segment in Segments)
+                {
+                    if (segment.Start <= address && address <= segment.End && segment.IsLive(timeRelativeMSec, log))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            internal bool IsLive(double timeRelativeMSec, TraceLog log)
+            {
+                foreach (var segment in Segments)
+                {
+                    if (segment.IsLive(timeRelativeMSec, log))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            internal void AddSegment(UniversalMappingSegment segment)
+            {
+                if (segment.EndTimeQPC == long.MaxValue)
+                {
+                    liveSegments.Add(Segments.Count);
+                }
+                Segments.Add(segment);
+            }
+
+            internal void Unload(Address start, Address end, long timeQPC, bool afterSamples = false)
+            {
+                if (end < start)
+                {
+                    return;
+                }
+
+                // Close each intersecting live segment and carry its surviving pieces forward.
+                bool changed = false;
+                for (int i = liveSegments.Count - 1; i >= 0; i--)
+                {
+                    int index = liveSegments[i];
+                    var segment = Segments[index];
+                    if (end < segment.Start || segment.End < start)
+                    {
+                        continue;
+                    }
+                    changed = true;
+                    segment.EndTimeQPC = timeQPC;
+                    segment.EndAfterSamples = afterSamples;
+                    Segments[index] = segment;
+                    liveSegments.RemoveAt(i);
+                    if (segment.Start < start)
+                    {
+                        AddSegment(new UniversalMappingSegment(segment.Start, start - 1, timeQPC, long.MaxValue, false));
+                    }
+                    if (end < segment.End)
+                    {
+                        AddSegment(new UniversalMappingSegment(end + 1, segment.End, timeQPC, long.MaxValue, false));
+                    }
+                }
+
+                if (changed && liveSegments.Count == 0)
+                {
+                    if (Module != null) { Module.unloadTimeQPC = timeQPC; }
+                    if (ManagedModule != null) { ManagedModule.unloadTimeQPC = timeQPC; }
+                }
+            }
+
+            internal readonly TraceLoadedModule Module;
+            internal readonly TraceManagedModule ManagedModule;
+            internal readonly List<UniversalMappingSegment> Segments = new List<UniversalMappingSegment>();
+            private readonly List<int> liveSegments = new List<int>();
+        }
+
+        internal struct UniversalMappingSegment
+        {
+            internal UniversalMappingSegment(Address start, Address end, long startTimeQPC, long endTimeQPC, bool endAfterSamples)
+            {
+                Start = start;
+                End = end;
+                StartTimeQPC = startTimeQPC;
+                EndTimeQPC = endTimeQPC;
+                EndAfterSamples = endAfterSamples;
+            }
+
+            internal bool IsLive(long timeQPC) =>
+                StartTimeQPC <= timeQPC && (timeQPC < EndTimeQPC || (EndAfterSamples && timeQPC == EndTimeQPC));
+
+            internal bool IsLive(double timeRelativeMSec, TraceLog log)
+            {
+                double start = log.QPCTimeToRelMSec(StartTimeQPC);
+                double end = log.QPCTimeToRelMSec(EndTimeQPC);
+                return start <= timeRelativeMSec && (timeRelativeMSec < end || (EndAfterSamples && timeRelativeMSec == end));
+            }
+
+            internal Address Start;
+            internal Address End;
+            internal long StartTimeQPC;
+            internal long EndTimeQPC;
+            internal bool EndAfterSamples;
+        }
+
         void IFastSerializable.ToStream(Serializer serializer)
         {
+            MaterializeUniversalModules();
             serializer.Write(process);
             serializer.Log("<WriteCollection count=\"" + modules.Count + "\">\r\n");
             serializer.Write(modules.Count);
@@ -7765,6 +8289,33 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             }
 
             serializer.Log("</WriteCollection>\r\n");
+            if (universalMappings != null)
+            {
+                serializer.WriteTagged(1);
+                serializer.WriteTagged(universalMappings.Count);
+                foreach (var mapping in universalMappings)
+                {
+                    serializer.WriteTagged(mapping.Module);
+                    serializer.WriteTagged(mapping.ManagedModule);
+                    serializer.WriteTagged(mapping.Segments.Count);
+                    foreach (var segment in mapping.Segments)
+                    {
+                        serializer.WriteTagged(unchecked((long)segment.Start));
+                        serializer.WriteTagged(unchecked((long)segment.End));
+                        serializer.WriteTagged(segment.StartTimeQPC);
+                        serializer.WriteTagged(segment.EndTimeQPC);
+                        serializer.WriteTagged(segment.EndAfterSamples);
+                    }
+                }
+                serializer.WriteTagged(universalModuleRecords?.Count ?? 0);
+                if (universalModuleRecords != null)
+                {
+                    foreach (var module in universalModuleRecords)
+                    {
+                        serializer.WriteTagged(module);
+                    }
+                }
+            }
         }
         void IFastSerializable.FromStream(Deserializer deserializer)
         {
@@ -7776,6 +8327,60 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 TraceLoadedModule elem; deserializer.Read(out elem);
                 modules.Add(elem);
             }
+            int version = 0;
+            if (deserializer.TryReadTagged(ref version))
+            {
+                if (version != 1)
+                {
+                    throw new InvalidDataException("Unsupported Universal mapping timeline version.");
+                }
+                int mappingCount = 0;
+                if (!deserializer.TryReadTagged(ref mappingCount) || mappingCount < 0)
+                {
+                    throw new InvalidDataException("Invalid Universal mapping count.");
+                }
+                universalMappings = new List<UniversalMappingLifetime>();
+                for (int i = 0; i < mappingCount; i++)
+                {
+                    TraceLoadedModule module = null;
+                    TraceManagedModule managed = null;
+                    int segmentCount = 0;
+                    if (!deserializer.TryReadTagged(ref module) || !deserializer.TryReadTagged(ref managed) ||
+                        !deserializer.TryReadTagged(ref segmentCount) || segmentCount < 0)
+                    {
+                        throw new InvalidDataException("Invalid Universal mapping.");
+                    }
+                    var mapping = new UniversalMappingLifetime(module, managed);
+                    for (int j = 0; j < segmentCount; j++)
+                    {
+                        long start = 0, end = 0, startTime = 0, endTime = 0;
+                        bool endAfterSamples = false;
+                        if (!deserializer.TryReadTagged(ref start) || !deserializer.TryReadTagged(ref end) ||
+                            !deserializer.TryReadTagged(ref startTime) || !deserializer.TryReadTagged(ref endTime) ||
+                            !deserializer.TryReadTagged(ref endAfterSamples))
+                        {
+                            throw new InvalidDataException("Invalid Universal mapping segment.");
+                        }
+                        mapping.AddSegment(new UniversalMappingSegment(unchecked((ulong)start), unchecked((ulong)end),
+                            startTime, endTime, endAfterSamples));
+                    }
+                    universalMappings.Add(mapping);
+                }
+                int moduleCount = 0;
+                if (!deserializer.TryReadTagged(ref moduleCount) || moduleCount < 0)
+                {
+                    throw new InvalidDataException("Invalid Universal module count.");
+                }
+                for (int i = 0; i < moduleCount; i++)
+                {
+                    TraceLoadedModule module = null;
+                    if (!deserializer.TryReadTagged(ref module) || module == null)
+                    {
+                        throw new InvalidDataException("Invalid Universal module.");
+                    }
+                    RememberUniversalModule(module);
+                }
+            }
         }
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator()
         {
@@ -7784,7 +8389,10 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         private TraceProcess process;
         private GrowableArray<TraceLoadedModule> modules;               // Contains unmanaged modules sorted by key
+        private List<TraceLoadedModule> pendingUniversalModules;
         private TraceModuleFile jitHelperModuleFile;
+        private List<UniversalMappingLifetime> universalMappings;
+        private HashSet<TraceLoadedModule> universalModuleRecords;
         #endregion
     }
 
@@ -8321,6 +8929,42 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             }
             Debug.Assert(firstCallee.Count == callStacks.Count);
             Debug.Assert(nextSibling.Count == callStacks.Count);
+            return ret;
+        }
+
+        /// <summary>
+        /// Returns the call stack that is 'stackIndex' with every frame whose code address is in 'takenCodeAddresses'
+        /// replaced by the code address that its address currently maps to in 'process'.   Returns 'stackIndex' if no
+        /// frame needs to change.  See TraceCodeAddresses.TakeUnresolvedCodeAddressesInRange.
+        /// </summary>
+        internal CallStackIndex ReplaceTakenCodeAddresses(CallStackIndex stackIndex, TraceProcess process, HashSet<CodeAddressIndex> takenCodeAddresses)
+        {
+            // Collect the frames from the leaf to the root.
+            var frames = new List<CallStackIndex>();
+            bool needsReplace = false;
+            for (CallStackIndex cur = stackIndex; cur >= 0; cur = callStacks[(int)cur].callerIndex)
+            {
+                frames.Add(cur);
+                needsReplace |= takenCodeAddresses.Contains(callStacks[(int)cur].codeAddressIndex);
+            }
+
+            if (!needsReplace)
+            {
+                return stackIndex;
+            }
+
+            // Re-intern from the root (the thread) to the leaf.
+            CallStackIndex ret = callStacks[(int)frames[frames.Count - 1]].callerIndex;
+            for (int i = frames.Count - 1; 0 <= i; --i)
+            {
+                CodeAddressIndex codeAddressIndex = callStacks[(int)frames[i]].codeAddressIndex;
+                if (takenCodeAddresses.Contains(codeAddressIndex))
+                {
+                    codeAddressIndex = codeAddresses.ReplaceTakenCodeAddressIndex(process, codeAddressIndex);
+                }
+                ret = InternCallStackIndex(codeAddressIndex, ret);
+            }
+
             return ret;
         }
 
@@ -8973,6 +9617,17 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         internal void AddUniversalDynamicSymbol(ProcessSymbolTraceData data, TraceProcess process)
         {
+            AddUniversalDynamicSymbol(data, process, null, null);
+        }
+
+        /// <summary>
+        /// Resolves code addresses in the range of the universal symbol 'data' to a method.   If 'codeAddressesInMapping'
+        /// is null, all unresolved code addresses of 'process' in the range are resolved (and considered resolved).
+        /// Otherwise only the code addresses in 'codeAddressesInMapping' (which must be sorted by address) are
+        /// considered.  This is used when the same address range is reused by different mappings over time.
+        /// </summary>
+        internal void AddUniversalDynamicSymbol(ProcessSymbolTraceData data, TraceProcess process, List<CodeAddressIndex> codeAddressesInMapping, TraceModuleFile mappingModuleFile)
+        {
             Debug.Assert(process != null);
 
             // EndAddress is inclusive, so add one to get the exclusive length.
@@ -8988,21 +9643,19 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
             dynamicMethodCount++;
             MethodIndex methodIndex = Microsoft.Diagnostics.Tracing.Etlx.MethodIndex.Invalid;
-            ModuleFileIndex moduleFileIndex = Microsoft.Diagnostics.Tracing.Etlx.ModuleFileIndex.Invalid;
-            TraceManagedModule module = null;
-            ForAllUnresolvedCodeAddressesInRange(process, data.StartAddress, symbolLength, true, delegate (ref CodeAddressInfo info)
+            ForAllCodeAddrAction resolve = delegate (ref CodeAddressInfo info)
             {
                 // If we already resolved, that means that the address was reused, so only add something if it does not already have
                 // information associated with it.
                 if (info.GetMethodIndex(this) == Microsoft.Diagnostics.Tracing.Etlx.MethodIndex.Invalid)
                 {
                     // Lazily create the method since many methods never have code samples in them.
-                    if (module == null)
+                    if (methodIndex == Microsoft.Diagnostics.Tracing.Etlx.MethodIndex.Invalid)
                     {
                         int index;
                         string moduleName = "UNKNOWN";
                         string methodName = data.Name;
-                        TraceLoadedModule loadedModule = process.LoadedModules.FindModuleAndIndexContainingAddress(data.StartAddress, data.TimeStampQPC, out index);
+                        TraceModuleFile moduleFile = mappingModuleFile;
 
                         // Try to parse the symbol as a universal symbol.
                         var parsed = NettraceUniversalConverter.ParseDotnetJittedSymbolName(data.Name);
@@ -9012,35 +9665,146 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                             methodName = parsed.Value.methodSignature;
                         }
 
-                        // We don't create a blanket jitted code module, so create one here.
-                        // Non-jitted symbols will already have a module, so loadedModule will not be null.
-                        if (loadedModule == null)
+                        // Jitted mappings have no blanket module; create one for the symbol.
+                        if (moduleFile == null)
                         {
-                            TraceModuleFile moduleFile = process.LoadedModules.UniversalMapping(moduleName, data.StartAddress, data.EndAddress, data.TimeStampQPC, null);
-                            loadedModule = process.LoadedModules.FindModuleAndIndexContainingAddress(data.StartAddress, data.TimeStampQPC, out index);
+                            TraceLoadedModule loadedModule = codeAddressesInMapping == null
+                                ? process.LoadedModules.FindModuleAndIndexContainingAddress(data.StartAddress, data.TimeStampQPC, out index)
+                                : null;
+                            if (loadedModule == null)
+                            {
+                                if (codeAddressesInMapping != null)
+                                {
+                                    moduleFile = process.LoadedModules.UniversalMapping(moduleName, data.StartAddress, data.EndAddress,
+                                        data.TimeStampQPC, null, true, out TraceLoadedModule syntheticModule, out TraceManagedModule syntheticManagedModule);
+                                    process.LoadedModules.RememberUniversalModule(syntheticModule);
+                                    process.LoadedModules.RememberUniversalModule(syntheticManagedModule);
+                                }
+                                else
+                                {
+                                    moduleFile = process.LoadedModules.UniversalMapping(moduleName, data.StartAddress, data.EndAddress, data.TimeStampQPC, null);
+                                }
+                            }
+                            else
+                            {
+                                moduleFile = loadedModule.ModuleFile;
+                            }
                         }
 
-                        // If the module still can't be found (e.g. invalid image size), skip this symbol.
-                        if (loadedModule == null)
-                        {
-                            return;
-                        }
-
-                        module = process.LoadedModules.GetOrCreateManagedModule(loadedModule.ModuleID, data.TimeStampQPC);
-                        moduleFileIndex = module.ModuleFile.ModuleFileIndex;
-                            
-                        methodIndex = methods.NewMethod(methodName, moduleFileIndex, (int)data.Id);
-                        
-                        // When universal traces support re-use of address space, we'll need to support it here.
+                        methodIndex = methods.NewMethod(methodName, moduleFile.ModuleFileIndex, (int)data.Id);
                     }
+                    info.SetMethodIndex(this, methodIndex);
+                }
+            };
 
-                    // Set the info (only if we found a module)
-                    if (module != null)
+            if (codeAddressesInMapping == null)
+            {
+                ForAllUnresolvedCodeAddressesInRange(process, data.StartAddress, symbolLength, true, resolve);
+                return;
+            }
+
+            // Binary search for the first code address >= StartAddress, then walk to the (inclusive) EndAddress.
+            int lo = 0;
+            int hi = codeAddressesInMapping.Count;
+            while (lo < hi)
+            {
+                int mid = lo + (hi - lo) / 2;
+                if (codeAddresses[(int)codeAddressesInMapping[mid]].Address < data.StartAddress)
+                {
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid;
+                }
+            }
+
+            for (int i = lo; i < codeAddressesInMapping.Count; i++)
+            {
+                CodeAddressIndex codeAddressIndex = codeAddressesInMapping[i];
+                if (data.EndAddress < codeAddresses[(int)codeAddressIndex].Address)
+                {
+                    break;
+                }
+
+                resolve(ref codeAddresses.UnderlyingArray[(int)codeAddressIndex]);
+            }
+        }
+
+        /// <summary>
+        /// Removes all unresolved code addresses of 'process' in the inclusive range [start, endInclusive] from the
+        /// per-process tables and appends their indexes to 'taken'.   Later references to these addresses in
+        /// 'process' get new code address indexes.  This is used to separate code that reuses the same address
+        /// over time (e.g. code that is unloaded and replaced) so each use can be resolved independently.
+        /// </summary>
+        internal void TakeUnresolvedCodeAddressesInRange(TraceProcess process, Address start, Address endInclusive, List<CodeAddressIndex> taken)
+        {
+            if (process.codeAddressesInProcess == null || endInclusive < start)
+            {
+                return;
+            }
+
+            if (!process.unresolvedCodeAddressesIsSorted)
+            {
+                // This is called for every mapping, and code addresses are added between mappings, so avoid
+                // sorting.  Compact the list in place, which preserves the order of the remaining entries.
+                int keep = 0;
+                for (int i = 0; i < process.unresolvedCodeAddresses.Count; i++)
+                {
+                    CodeAddressIndex codeAddrIdx = process.unresolvedCodeAddresses[i];
+                    Address codeAddr = codeAddresses[(int)codeAddrIdx].Address;
+                    if (start <= codeAddr && codeAddr <= endInclusive)
                     {
-                        info.SetMethodIndex(this, methodIndex);
+                        taken.Add(codeAddrIdx);
+                        process.codeAddressesInProcess.Remove(codeAddr);
+                    }
+                    else
+                    {
+                        process.unresolvedCodeAddresses[keep++] = codeAddrIdx;
                     }
                 }
-            });
+                process.unresolvedCodeAddresses.Count = keep;
+                Debug.Assert(process.unresolvedCodeAddresses.Count == process.codeAddressesInProcess.Count);
+                return;
+            }
+
+            int startIdx;
+            if (!process.unresolvedCodeAddresses.BinarySearch(start, out startIdx, (addr, codeIdx) => addr.CompareTo(codeAddresses[(int)codeIdx].Address)))
+            {
+                startIdx++;
+            }
+
+            int curIdx = startIdx;
+            while (curIdx < process.unresolvedCodeAddresses.Count)
+            {
+                CodeAddressIndex codeAddrIdx = process.unresolvedCodeAddresses[curIdx];
+                Address codeAddr = codeAddresses[(int)codeAddrIdx].Address;
+                if (endInclusive < codeAddr)
+                {
+                    break;
+                }
+
+                taken.Add(codeAddrIdx);
+                process.codeAddressesInProcess.Remove(codeAddr);
+                curIdx++;
+            }
+
+            if (curIdx != startIdx)
+            {
+                process.unresolvedCodeAddresses.RemoveRange(startIdx, curIdx - startIdx);
+            }
+            Debug.Assert(process.unresolvedCodeAddresses.Count == process.codeAddressesInProcess.Count);
+        }
+
+        /// <summary>
+        /// Returns the code address index that 'address' currently maps to in 'process' (creating it if necessary)
+        /// in place of 'oldCodeAddressIndex', which must have been removed by TakeUnresolvedCodeAddressesInRange.
+        /// The usage count is moved from the old index to the new one.
+        /// </summary>
+        internal CodeAddressIndex ReplaceTakenCodeAddressIndex(TraceProcess process, CodeAddressIndex oldCodeAddressIndex)
+        {
+            codeAddresses.UnderlyingArray[(int)oldCodeAddressIndex].InclusiveCount--;
+            return GetOrCreateCodeAddressIndex(process, codeAddresses[(int)oldCodeAddressIndex].Address);
         }
 
         /// <summary>
@@ -9202,7 +9966,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// <summary>
         /// All processes might have kernel addresses in them, this returns the kernel process (process ID == 0) if 'address' is a kernel address.
         /// </summary>
-        private TraceProcess ProcessForAddress(TraceProcess process, Address address)
+        internal TraceProcess ProcessForAddress(TraceProcess process, Address address)
         {
             if (process.IsKernelAddress(address, log.pointerSize))
             {
@@ -9855,6 +10619,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 methodOrProcessOrIlMapIndex = -2 - ((int)processIndex);      // Encode process index to make it unambiguous with a method index.
                 InclusiveCount = 0;
                 optimizationTier = Parsers.Clr.OptimizationTier.Unknown;
+                skipLiveImageLookup = false;
                 Debug.Assert(GetProcessIndex(null) == processIndex);
             }
 
@@ -9926,8 +10691,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 }
 
                 TraceProcess process = codeAddresses.log.Processes[GetProcessIndex(codeAddresses)];
-                int index;
-                TraceLoadedModule loadedModule = process.LoadedModules.FindModuleAndIndexContainingAddress(Address, long.MaxValue - 1, out index);
+                TraceLoadedModule loadedModule = skipLiveImageLookup ? null : process.LoadedModules.GetLiveModuleContainingAddress(Address);
                 if (loadedModule != null)
                 {
                     SetModuleFileIndex(loadedModule.ModuleFile);
@@ -10024,6 +10788,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
             internal ModuleFileIndex moduleFileIndex;
 
             internal OptimizationTier optimizationTier;
+            internal bool skipLiveImageLookup;
         }
 
         private ILMapIndex UnloadILMapForMethod(MethodIndex methodIndex, MethodLoadUnloadVerboseTraceData data)
@@ -10847,21 +11612,54 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
             if (moduleFile == null)
             {
-                moduleFile = new TraceModuleFile(nativePath, imageBase, (ModuleFileIndex)moduleFiles.Count);
-                moduleFiles.Add(moduleFile);
-                if (nativePath != null)
-                {
-                    TraceModuleFile prevValue;
-                    if (moduleFilesByName.TryGetValue(nativePath, out prevValue))
-                    {
-                        moduleFile.next = prevValue;
-                    }
-
-                    moduleFilesByName[nativePath] = moduleFile;
-                }
+                moduleFile = CreateModuleFile(nativePath, imageBase);
             }
 
             Debug.Assert(moduleFilesByName == null || moduleFiles.Count >= moduleFilesByName.Count);
+            return moduleFile;
+        }
+
+        internal TraceModuleFile GetOrCreateUniversalModuleFile(string nativePath, Address imageBase, ulong metadataId)
+        {
+            if (nativePath == null)
+            {
+                return CreateModuleFile(null, imageBase, true);
+            }
+            if (universalModuleFiles == null)
+            {
+                universalModuleFiles = new Dictionary<string, Dictionary<(ulong, ulong), TraceModuleFile>>(StringComparer.OrdinalIgnoreCase);
+            }
+            if (!universalModuleFiles.TryGetValue(nativePath, out var files))
+            {
+                files = new Dictionary<(ulong, ulong), TraceModuleFile>();
+                universalModuleFiles.Add(nativePath, files);
+            }
+            var key = ((ulong)imageBase, metadataId);
+            if (!files.TryGetValue(key, out var moduleFile))
+            {
+                moduleFile = CreateModuleFile(nativePath, imageBase, true);
+                files.Add(key, moduleFile);
+            }
+            return moduleFile;
+        }
+
+        private TraceModuleFile CreateModuleFile(string nativePath, Address imageBase, bool isUniversal = false)
+        {
+            if (nativePath != null && !isUniversal)
+            {
+                EnsureModuleFilesByName();
+            }
+            var moduleFile = new TraceModuleFile(nativePath, imageBase, (ModuleFileIndex)moduleFiles.Count);
+            moduleFile.isUniversal = isUniversal;
+            moduleFiles.Add(moduleFile);
+            if (nativePath != null && !isUniversal)
+            {
+                if (moduleFilesByName.TryGetValue(nativePath, out TraceModuleFile previous))
+                {
+                    moduleFile.next = previous;
+                }
+                moduleFilesByName[nativePath] = moduleFile;
+            }
             return moduleFile;
         }
 
@@ -10870,32 +11668,8 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         internal TraceModuleFile GetModuleFile(string fileName, Address imageBase)
         {
-            TraceModuleFile moduleFile;
-            if (moduleFilesByName == null)
-            {
-                moduleFilesByName = new Dictionary<string, TraceModuleFile>(Math.Max(256, moduleFiles.Count + 4), StringComparer.OrdinalIgnoreCase);
-                for (int i = 0; i < moduleFiles.Count; i++)
-                {
-                    moduleFile = moduleFiles[i];
-                    Debug.Assert(moduleFile.next == null);
-
-                    if (string.IsNullOrEmpty(moduleFile.fileName))
-                    {
-                        continue;
-                    }
-
-                    TraceModuleFile collision;
-                    if (moduleFilesByName.TryGetValue(moduleFile.fileName, out collision))
-                    {
-                        moduleFile.next = collision;
-                    }
-                    else
-                    {
-                        moduleFilesByName.Add(moduleFile.fileName, moduleFile);
-                    }
-                }
-            }
-            if (moduleFilesByName.TryGetValue(fileName, out moduleFile))
+            EnsureModuleFilesByName();
+            if (moduleFilesByName.TryGetValue(fileName, out TraceModuleFile moduleFile))
             {
                 do
                 {
@@ -10909,6 +11683,31 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
                 } while (moduleFile != null);
             }
             return moduleFile;
+        }
+
+        private void EnsureModuleFilesByName()
+        {
+            if (moduleFilesByName == null)
+            {
+                moduleFilesByName = new Dictionary<string, TraceModuleFile>(Math.Max(256, moduleFiles.Count + 4), StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < moduleFiles.Count; i++)
+                {
+                    var moduleFile = moduleFiles[i];
+                    Debug.Assert(moduleFile.next == null);
+
+                    if (string.IsNullOrEmpty(moduleFile.fileName) || moduleFile.isUniversal)
+                    {
+                        continue;
+                    }
+
+                    TraceModuleFile collision;
+                    if (moduleFilesByName.TryGetValue(moduleFile.fileName, out collision))
+                    {
+                        moduleFile.next = collision;
+                    }
+                    moduleFilesByName[moduleFile.fileName] = moduleFile;
+                }
+            }
         }
 
         internal TraceModuleFiles(TraceLog log)
@@ -10944,6 +11743,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
 
         private TraceLog log;
         private Dictionary<string, TraceModuleFile> moduleFilesByName;
+        private Dictionary<string, Dictionary<(ulong, ulong), TraceModuleFile>> universalModuleFiles;
         private GrowableArray<TraceModuleFile> moduleFiles;
         #endregion
     }
@@ -10995,13 +11795,14 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         /// </summary>
         public Address ImageBase { get { return imageBase; } }
         /// <summary>
-        /// Returns the size of the DLL when loaded in memory
+        /// Returns the size of the DLL when loaded in memory. Universal mapping sizes larger than
+        /// <see cref="long.MaxValue"/> are capped at that value.
         /// </summary>
         public long ImageSize { get { return imageSize; } }
         /// <summary>
-        /// Returns the address just past the memory the module uses.
+        /// Returns the address just past the memory the module uses, wrapping on address overflow.
         /// </summary>
-        public Address ImageEnd { get { return (Address)((ulong)imageBase + (uint)imageSize); } }
+        public Address ImageEnd { get { return (Address)((ulong)imageBase + (isUniversal ? (ulong)imageSize : (uint)imageSize)); } }
 
         /// <summary>
         /// The name of the symbol file (PDB file) associated with the DLL
@@ -11213,6 +12014,7 @@ namespace Microsoft.Diagnostics.Tracing.Etlx
         internal string name;
         private ModuleFileIndex moduleFileIndex;
         internal TraceModuleFile next;          // Chain of modules that have the same path (But different image bases)
+        internal bool isUniversal;             // Reconstructed from the Universal module records when reading ETLX.
 
         internal string fileVersion;
         internal string productName;

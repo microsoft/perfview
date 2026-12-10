@@ -593,8 +593,13 @@ namespace TraceEventTests
                         : log.Processes.First(p => p.ProcessID == 1234);
                     if (sharedWithAnotherProcess)
                     {
-                        process.LoadedModules.UniversalMapping(
+                        TraceModuleFile alias = process.LoadedModules.UniversalMapping(
                             host.FilePath, host.ImageBase, host.ImageEnd, 100_001, null);
+                        if (alias != host)
+                        {
+                            // Universal and native files are isolated; model the shared host explicitly.
+                            alias.managedModule = host;
+                        }
                     }
                     if (!unknownFlavor || !sharedWithAnotherProcess)
                     {
