@@ -1218,6 +1218,8 @@ namespace TraceEventTests
                     out var universal, out var universalManaged);
                 modules.RecordUniversalMapping(0x200000, 0x2000ff, 3, universal, universalManaged);
                 Assert.Same(native, modules.GetLoadedModule("shared.so", 4L).ModuleFile);
+                Assert.Same(native, modules.GetLoadedModule("shared.so", 4L, TraceLoadedModuleKind.Native).ModuleFile);
+                Assert.Same(universalManaged, modules.GetLoadedModule("shared.so", 4L, TraceLoadedModuleKind.Managed));
                 LoadTestImage(modules, TraceEventOpcode.Stop, 5, 0x100000, 0x100, "shared.so", false);
                 Assert.Same(universal, modules.GetLoadedModule("shared.so", 6L));
             }
@@ -1592,6 +1594,8 @@ namespace TraceEventTests
                     Assert.Equal("old.so", modules.GetModuleContainingAddress(Base + 0xff, 399).FilePath);
                     Assert.Null(modules.GetModuleContainingAddress(Base + 0x100, 399));
                     Assert.NotNull(modules.GetLoadedModule("new.so", 399.0));
+                    Assert.IsType<TraceLoadedModule>(modules.GetLoadedModule("new.so", 399.0, TraceLoadedModuleKind.Native));
+                    Assert.IsType<TraceManagedModule>(modules.GetLoadedModule("new.so", 399.0, TraceLoadedModuleKind.Managed));
                     Assert.Equal(449, modules.GetLoadedModule("old.so", 399.0).UnloadTimeRelativeMSec);
                     Assert.Equal(499, modules.GetLoadedModule("new.so", 399.0).UnloadTimeRelativeMSec);
                     Assert.Null(modules.GetLoadedModule("old.so", 449.0));
@@ -1599,6 +1603,7 @@ namespace TraceEventTests
                     Assert.Equal("new.so", modules.GetModuleContainingAddress(Base + 0x40, 449).FilePath);
                     Assert.Null(modules.GetModuleContainingAddress(Base + 0x40, 499));
                     Assert.Null(modules.GetLoadedModule("new.so", 499.0));
+                    Assert.Null(modules.GetLoadedModule("new.so", 499.0, TraceLoadedModuleKind.Managed));
                     Assert.Null(modules.GetModuleContainingAddress(Base + 0x40, 599));
                     Assert.Null(modules.GetLoadedModule("UNKNOWN", 599.0));
                     Assert.Equal(649, modules.GetModuleContainingAddress(Base + 0x40, 649).LoadTimeRelativeMSec);
