@@ -787,10 +787,14 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             {
                                 ew.WriteStartElement("event");
                                 // An event written with its message id has its Id, Version and Opcode in the id, which keeps
-                                // apart events that differ only in those bytes (e.g. Kerberos's 0x0000000D and 0x8000000D).
+                                // apart events that differ only in those bytes (e.g. Kerberos's 0x0000000D and 0x8000000D), and
+                                // so has no version of its own.
                                 ew.WriteAttributeString("value", messageIdValue ? "0x" + messageId.ToString("X8") : eventInfo->EventDescriptor.Id.ToString());
                                 ew.WriteAttributeString("symbol", symbolName);
-                                ew.WriteAttributeString("version", messageIdValue ? "0" : eventInfo->EventDescriptor.Version.ToString());
+                                if (!messageIdValue)
+                                {
+                                    ew.WriteAttributeString("version", eventInfo->EventDescriptor.Version.ToString());
+                                }
                                 // Task 0 means the event has no task, and a valid manifest cannot declare task 0.
                                 if (!validManifest || eventInfo->EventDescriptor.Task != 0)
                                 {

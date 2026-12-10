@@ -290,7 +290,8 @@ namespace TraceEventTests
 
         /// <summary>
         /// Test that GenerateValidManifest writes an Event Log event's message id as its value, with the
-        /// win:EventlogClassic keyword that mc.exe needs to accept it.  Microsoft-Windows-Security-Kerberos has Event Log
+        /// win:EventlogClassic keyword that mc.exe needs to accept it, and no version, since the message id holds the
+        /// event's Version byte.  Microsoft-Windows-Security-Kerberos has Event Log
         /// events, such as 0x0000000D and 0x8000000D (both Id 13, Version 0).
         /// </summary>
         [WindowsFact]
@@ -306,6 +307,7 @@ namespace TraceEventTests
                 string symbol = eventNode.GetAttribute("symbol");
                 Assert.Equal("0x" + symbol.Substring("Message_0x".Length), eventNode.GetAttribute("value"));
                 Assert.Contains("win:EventlogClassic", eventNode.GetAttribute("keywords").Split(' '));
+                Assert.False(eventNode.HasAttribute("version"));
             }
         }
 
