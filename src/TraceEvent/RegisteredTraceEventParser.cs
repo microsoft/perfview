@@ -163,8 +163,6 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // In a valid manifest, the opcodes declared for the whole provider rather than inside a task, by value: those of
             // events without a task, and provider-level opcodes used by events with a task.
             SortedDictionary<int, OpcodeInfo> providerOpcodes = new SortedDictionary<int, OpcodeInfo>();
-            // In a valid manifest, the template ids used so far, so that different layouts get different ids.
-            HashSet<string> templateNames = new HashSet<string>();
             // In a valid manifest, the event symbols used so far, and the id of the event that has each.
             Dictionary<string, int> symbolNames = new Dictionary<string, int>();
             // Templates: KEY is the rendered XML content of the template fields, VALUE is the template name
@@ -479,7 +477,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             {
                                 // winmeta.xml defines opcodes 0-9 and 240-255, so only the provider's own opcodes (10-239)
                                 // have names of their own.
-                                bool providerOpcode = 10 <= eventInfo->EventDescriptor.Opcode && eventInfo->EventDescriptor.Opcode < 240;
+                                bool providerOpcode = WinmetaNames.GetOpcodeName(eventInfo->EventDescriptor.Opcode) == null;
                                 string opcodeFieldName = null;
                                 if (validManifest && providerOpcode)
                                 {
@@ -841,13 +839,9 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     }
 
                                     // In a valid manifest, a different layout never reuses a template id.
-                                    while (validManifest && templateNames.Contains(templateName))
+                                    while (validManifest && templateIntern.ContainsValue(templateName))
                                     {
                                         templateName = templateName + "_" + eventInfo->EventDescriptor.Id.ToString();
-                                    }
-                                    if (validManifest)
-                                    {
-                                        templateNames.Add(templateName);
                                     }
 
                                     templateIntern[templateContent] = templateName;
@@ -1239,17 +1233,20 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                     {
                         var fieldsDesc = (TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY*)bufferPtr;
                         var fieldInfo = (TraceEventNativeMethods.PROVIDER_FIELD_INFO*)&fieldsDesc[1];
-                        // Only the first entry is read, so it and the header before it must be in the 'size' bytes TDH
-                        // returned.  A string that is not within them is treated as absent.
-                        if (TraceEventNativeMethods.TdhQueryProviderFieldInformation(ref providerGuid, value, fieldType, fieldsDesc, ref size) == 0 &&
-                            TdhEventParser.ValidateRange(size, 0, sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY) + sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFO)) &&
-                            fieldsDesc->NumberOfElements > 0 &&
-                            TdhEventParser.TryReadUnicodeString(bufferPtr, fieldInfo->NameOffset, size, out name) && name != null)
+                        if (TraceEventNativeMethods.TdhQueryProviderFieldInformation(ref providerGuid, value, fieldType, fieldsDesc, ref size) == 0)
                         {
-                            // TDH appends a space to the message.
-                            if (TdhEventParser.TryReadUnicodeString(bufferPtr, fieldInfo->DescriptionOffset, size, out message) && message != null)
+                            // Only the first entry is read, so it and the header before it must be in the bytes TDH
+                            // returned (at most the buffer's size).  A string that is not within them is treated as absent.
+                            size = Math.Min(size, buffer.Length);
+                            if (TdhEventParser.ValidateRange(size, 0, sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY) + sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFO)) &&
+                                fieldsDesc->NumberOfElements > 0 &&
+                                TdhEventParser.TryReadUnicodeString(bufferPtr, fieldInfo->NameOffset, size, out name) && name != null)
                             {
-                                message = message.Trim();
+                                // TDH appends a space to the message.
+                                if (TdhEventParser.TryReadUnicodeString(bufferPtr, fieldInfo->DescriptionOffset, size, out message) && message != null)
+                                {
+                                    message = message.Trim();
+                                }
                             }
                         }
                     }
