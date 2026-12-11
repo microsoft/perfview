@@ -3167,33 +3167,38 @@ namespace Microsoft.Diagnostics.Tracing.Session
 
             Debug.Assert(hr == 122);     // ERROR_INSUFFICIENT_BUFFER
 
-            var buffer = stackalloc byte[buffSize];
-            var fieldsDesc = (TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY*)buffer;
-            hr = TraceEventNativeMethods.TdhEnumerateProviderFieldInformation(ref providerGuid, fieldType, fieldsDesc, ref buffSize);
-            if (hr != 0)
+            // TDH sets the size, so the buffer is on the heap rather than the thread's stack.
+            var buffer = new byte[buffSize];
+            fixed (byte* pBuffer = buffer)
             {
-                throw new InvalidOperationException("Provider with ID " + providerGuid.ToString() + " not found.");
-            }
+                var fieldsDesc = (TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY*)pBuffer;
+                hr = TraceEventNativeMethods.TdhEnumerateProviderFieldInformation(ref providerGuid, fieldType, fieldsDesc, ref buffSize);
+                if (hr != 0)
+                {
+                    throw new InvalidOperationException("Provider with ID " + providerGuid.ToString() + " not found.");
+                }
 
-            // The header and every entry must be in the 'buffSize' bytes TDH returned.
-            int headerSize = sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY);
-            if (!RegisteredTraceEventParser.TdhEventParser.ValidateRange(buffSize, 0, headerSize) ||
-                !RegisteredTraceEventParser.TdhEventParser.ValidateRange(buffSize, headerSize, (long)fieldsDesc->NumberOfElements * sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFO)))
-            {
-                return ret;
-            }
+                // The header and every entry must be in the bytes TDH returned (at most the buffer's size).
+                int filledSize = Math.Min(buffSize, buffer.Length);
+                int headerSize = sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY);
+                if (!RegisteredTraceEventParser.TdhEventParser.ValidateRange(filledSize, 0, headerSize) ||
+                    !RegisteredTraceEventParser.TdhEventParser.ValidateRange(filledSize, headerSize, (long)fieldsDesc->NumberOfElements * sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFO)))
+                {
+                    return ret;
+                }
 
-            var fields = (TraceEventNativeMethods.PROVIDER_FIELD_INFO*)&fieldsDesc[1];
-            for (int i = 0; i < fieldsDesc->NumberOfElements; i++)
-            {
-                var field = new ProviderDataItem();
-                // An offset of 0 means there is no string (the buffer starts with the element count), and a string that
-                // is not within the buffer is treated the same way.
-                string name, description;
-                field.Name = RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(buffer, fields[i].NameOffset, buffSize, out name) && name != null ? name : string.Empty;
-                field.Description = RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(buffer, fields[i].DescriptionOffset, buffSize, out description) && description != null ? description : string.Empty;
-                field.Value = fields[i].Value;
-                ret.Add(field);
+                var fields = (TraceEventNativeMethods.PROVIDER_FIELD_INFO*)&fieldsDesc[1];
+                for (int i = 0; i < fieldsDesc->NumberOfElements; i++)
+                {
+                    var field = new ProviderDataItem();
+                    // An offset of 0 means there is no string (the buffer starts with the element count), and a string that
+                    // is not within the buffer is treated the same way.
+                    string name, description;
+                    field.Name = RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(pBuffer, fields[i].NameOffset, filledSize, out name) && name != null ? name : string.Empty;
+                    field.Description = RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(pBuffer, fields[i].DescriptionOffset, filledSize, out description) && description != null ? description : string.Empty;
+                    field.Value = fields[i].Value;
+                    ret.Add(field);
+                }
             }
 
             return ret;
