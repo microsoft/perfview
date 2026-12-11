@@ -1,8 +1,8 @@
 namespace Microsoft.Diagnostics.Tracing.Parsers
 {
     /// <summary>
-    /// The opcodes and levels that winmeta.xml defines, which manifests refer to by their win: names and providers cannot
-    /// declare themselves.
+    /// The opcodes, levels and keywords that winmeta.xml defines, which manifests refer to by their win: names and
+    /// providers cannot declare themselves.
     /// </summary>
     internal static class WinmetaNames
     {
@@ -37,7 +37,38 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             return 0 <= level && level < s_levelNames.Length ? s_levelNames[level] : null;
         }
 
+        /// <summary>
+        /// Returns winmeta.xml's name for the keyword bit 'keyword' (for example "win:ResponseTime" for
+        /// 0x1000000000000), or null if it is not one of the keywords 48-54.
+        /// </summary>
+        internal static string GetKeywordName(ulong keyword)
+        {
+            for (int i = 0; i < s_keywordNames.Length; i++)
+            {
+                if (keyword == 1UL << (FirstKeywordBit + i))
+                {
+                    return s_keywordNames[i];
+                }
+            }
+
+            return null;
+        }
+
         #region private
+        // The bit of winmeta.xml's first keyword in s_keywordNames.
+        private const int FirstKeywordBit = 48;
+
+        // winmeta.xml's names for keywords 48-54, indexed by bit - FirstKeywordBit.  Windows SDK 10.0.26100's winmeta.xml
+        // calls bit 49 win:ReservedKeyword49 (so its mc.exe rejects win:WDIContext), and src\related\EventRegister\winmeta.xml
+        // calls bit 48 win:ReservedKeyword48.
+        // win:EventlogClassic (55) is not here: with it, mc.exe takes an event's value as its Event Log message id.
+        // winmeta.xml reserves bits 56-63 for channel information.
+        private static readonly string[] s_keywordNames =
+        {
+            "win:ResponseTime", "win:WDIContext", "win:WDIDiag", "win:SQM", "win:AuditFailure", "win:AuditSuccess",
+            "win:CorrelationHint",
+        };
+
         // winmeta.xml's win:Receive opcode.  Opcodes above it are winmeta.xml's reserved opcodes.
         private const int ReceiveOpcode = 240;
 

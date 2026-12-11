@@ -1455,19 +1455,21 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         /// </summary>
         /// <param name="keywords">The keyword names, keyed by mask.</param>
         /// <param name="keywordSet">The keywords to list.</param>
-        /// <param name="keywordNames">If not null, the names used so far, which a new name must not repeat.</param>
+        /// <param name="keywordNames">If not null (a valid manifest), the names used so far, which a new name must not
+        /// repeat; winmeta.xml's keywords 48-54 are then listed too, by winmeta.xml's names.</param>
         private static string GetKeywordStr(SortedDictionary<ulong, string> keywords, ulong keywordSet, HashSet<string> keywordNames)
         {
             var ret = "";
             // TODO FIX NOW  what should we be doing here?   I do want pass along channel information
-            // We skip the reserved keywords (48 and above)
-            for (int i = 0; i < 48; i++)
+            // We skip the reserved keywords (48 and above), except that a valid manifest lists winmeta.xml's 48-54.
+            int keywordBits = keywordNames != null ? 55 : 48;
+            for (int i = 0; i < keywordBits; i++)
             {
                 ulong keyword = 1UL << i;
                 if ((keyword & keywordSet) != 0)
                 {
-                    string keywordStr;
-                    if (!keywords.TryGetValue(keyword, out keywordStr))
+                    string keywordStr = WinmetaNames.GetKeywordName(keyword);
+                    if (keywordStr == null && !keywords.TryGetValue(keyword, out keywordStr))
                     {
                         keywordStr = "keyword_" + keyword.ToString("x");
                         if (keywordNames != null)

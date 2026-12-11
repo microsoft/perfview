@@ -481,6 +481,41 @@ namespace TraceEventTests
         }
 
         /// <summary>
+        /// Test that with GenerateValidManifest, events list winmeta.xml's keywords 48-54 by name and the provider does
+        /// not declare them.  Microsoft-Windows-Services event 101 has win:ResponseTime (0x1000000000000).
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_UsesWinmetaKeywordNames()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Services", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+
+            foreach (XmlElement keyword in manifest.SelectNodes("//e:keywords/e:keyword", nsmgr))
+            {
+                Assert.False(keyword.GetAttribute("name").StartsWith("win:"), $"The provider declares winmeta.xml's keyword '{keyword.GetAttribute("name")}'");
+            }
+
+            var eventNode = (XmlElement)manifest.SelectSingleNode("//e:events/e:event[@value='101']", nsmgr);
+            Assert.NotNull(eventNode);
+            Assert.Contains("win:ResponseTime", eventNode.GetAttribute("keywords").Split(' '));
+        }
+
+        /// <summary>
+        /// Test that without GenerateValidManifest, winmeta.xml's keywords 48-54 are still left out, as they always have
+        /// been.  Microsoft-Windows-Services event 101 has win:ResponseTime (0x1000000000000).
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_OmitsWinmetaKeywordsWithoutGenerateValidManifest()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Services", ManifestGenerationOptions.None, out nsmgr);
+
+            var eventNode = (XmlElement)manifest.SelectSingleNode("//e:events/e:event[@value='101']", nsmgr);
+            Assert.NotNull(eventNode);
+            Assert.DoesNotContain("win:ResponseTime", eventNode.GetAttribute("keywords").Split(' '));
+        }
+
+        /// <summary>
         /// Test that with GenerateValidManifest, event levels use winmeta.xml's names and the provider's own levels are
         /// declared.  Microsoft-Windows-TCPIP defines TcpSummary (16) and TcpIpPerPacket (17); Microsoft-JScript has
         /// events at level 0, which winmeta.xml calls win:LogAlways.
