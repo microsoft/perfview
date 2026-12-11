@@ -118,8 +118,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Maps: KEY is the map name, VALUE is the display name for the map attribute
             Dictionary<string, string> enumDisplayNames = new Dictionary<string, string>();
             List<KeyValuePair<string, string>> enumLocalizations = new List<KeyValuePair<string, string>>();
+            // Map strings: KEY is the string id, VALUE is its text (the same strings as enumLocalizations, for lookup)
+            Dictionary<string, string> mapStringTexts = new Dictionary<string, string>(StringComparer.Ordinal);
 
-            // Track emitted string IDs to prevent duplicates in the stringTable
+            // Track emitted string IDs to prevent duplicates in the stringTable (map string IDs are in mapStringTexts)
             HashSet<string> emittedStringIds = new HashSet<string>();
 
             // Any task names used so far 
@@ -399,14 +401,30 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                                 // TDH sets the size to the bytes it used, so pass enumBuffer's full size each time.
                                                 int enumBufferSize = buffSize;
                                                 var hr = TdhGetEventMapInformation(&eventRecord, mapName, enumInfo, ref enumBufferSize);
-                                                if (hr == 0)
+                                                // TDH sets enumBufferSize to the bytes it filled, which bounds every read below: the
+                                                // EVENT_MAP_INFO header and entry array must fit, and so must every name.
+                                                int entryArrayOffset = (int)((byte*)&enumInfo->MapEntryArray - enumBuffer);
+                                                string enumName;
+                                                // We only support manifest enums for now.
+                                                if (hr == 0 && enumBufferSize <= buffSize &&
+                                                    TdhEventParser.ValidateRange(enumBufferSize, 0, entryArrayOffset) &&
+                                                    enumInfo->EntryCount >= 0 &&
+                                                    TdhEventParser.ValidateRange(enumBufferSize, entryArrayOffset, (long)enumInfo->EntryCount * sizeof(EVENT_MAP_ENTRY)) &&
+                                                    (enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP ||
+                                                     enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP) &&
+                                                    TdhEventParser.TryReadMapName(enumInfo, enumBuffer, enumBufferSize, out enumName))
                                                 {
-                                                    // We only support manifest enums for now.  
-                                                    if (enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP ||
-                                                        enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP)
+                                                    // Read every entry name first, so that a map with an unreadable entry is skipped whole.
+                                                    EVENT_MAP_ENTRY* mapEntries = &enumInfo->MapEntryArray;
+                                                    var valueNames = new string[enumInfo->EntryCount];
+                                                    bool entriesRead = true;
+                                                    for (int k = 0; k < enumInfo->EntryCount && entriesRead; k++)
                                                     {
-                                                        string enumName = new string((char*)(&enumBuffer[enumInfo->NameOffset]));
+                                                        entriesRead = TdhEventParser.TryReadUnicodeString(enumBuffer, mapEntries[k].NameOffset, enumBufferSize, out valueNames[k]) && valueNames[k] != null;
+                                                    }
 
+                                                    if (entriesRead)
+                                                    {
                                                         // Render map XML using XmlWriter
                                                         var mapSb = new StringBuilder();
                                                         using (var mw = XmlWriter.Create(mapSb, fragmentSettings))
@@ -416,21 +434,28 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                                                     ? "valueMap" : "bitMap");
                                                             mw.WriteAttributeString("name", enumName);
 
-                                                            EVENT_MAP_ENTRY* mapEntries = &enumInfo->MapEntryArray;
                                                             for (int k = 0; k < enumInfo->EntryCount; k++)
                                                             {
                                                                 int value = mapEntries[k].Value;
-                                                                string valueName = new string((char*)(&enumBuffer[mapEntries[k].NameOffset])).Trim();
-                                                                string stringId = $"map_{enumName}{valueName}";
+                                                                // Text that is only whitespace (e.g. TCPIP_Protocol_ValueMap's 0x4) is kept: trimmed
+                                                                // to nothing, its string would have no value, which mc.exe rejects.
+                                                                string valueText = valueNames[k];
+                                                                string valueName = valueText.Trim();
+                                                                if (valueName.Length == 0)
+                                                                {
+                                                                    valueName = valueText;
+                                                                }
+                                                                string stringId = GetMapStringId(enumName, value, valueName, mapStringTexts);
 
                                                                 mw.WriteStartElement("map");
                                                                 mw.WriteAttributeString("value", $"0x{value:x}");
                                                                 mw.WriteAttributeString("message", $"$(string.{stringId})");
                                                                 mw.WriteEndElement();
 
-                                                                if (emittedStringIds.Add(stringId))
+                                                                if (!mapStringTexts.ContainsKey(stringId))
                                                                 {
                                                                     enumLocalizations.Add(new KeyValuePair<string, string>(stringId, valueName));
+                                                                    mapStringTexts.Add(stringId, valueName);
                                                                 }
                                                             }
 
@@ -583,6 +608,13 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 writer.WriteAttributeString("xmlns", "xs", null, "http://www.w3.org/2001/XMLSchema");
                 writer.WriteAttributeString("xmlns", "xsi", null, "http://www.w3.org/2001/XMLSchema-instance");
                 writer.WriteAttributeString("xmlns", "win", null, "http://manifests.microsoft.com/win/2004/08/windows/events");
+
+                // A provider's names can have a namespace prefix (e.g. ut:TcpipEndpoint).  Its own manifest declared the
+                // prefix, but TDH keeps only the name, so declare each prefix again with a placeholder namespace.
+                foreach (var prefix in GetNamePrefixes(keywords, tasks))
+                {
+                    writer.WriteAttributeString("xmlns", prefix, null, "urn:unknown-namespace:" + prefix);
+                }
                 
                 writer.WriteStartElement("events");
                 
@@ -640,7 +672,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         writer.WriteStartElement("opcodes");
                         foreach (var keyValue in task.Opcodes)
                         {
-                            string opcodeStringId = $"opcode_{task.Name}{keyValue.Value}";
+                            // One string per opcode name, shared by every task that uses the opcode.  mc.exe keeps only the low byte of the
+                            // task in an opcode's message id, so tasks such as 4 and 516 give the same opcode the same id, which is an
+                            // error if their messages are different strings.
+                            string opcodeStringId = $"opcode_{keyValue.Value}";
                             writer.WriteStartElement("opcode");
                             writer.WriteAttributeString("name", keyValue.Value);
                             writer.WriteAttributeString("message", $"$(string.{opcodeStringId})");
@@ -799,12 +834,102 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
         }
 
+        /// <summary>
+        /// Returns the string id for the text of a map entry, unique among the ids in 'mapStringTexts' (id to text) that
+        /// hold other text.  The id is built from the text, except for text that is only whitespace: whitespace such as
+        /// a line feed would break the message reference, so that id is built from the entry's value.
+        /// </summary>
+        internal static string GetMapStringId(string mapName, int value, string text, Dictionary<string, string> mapStringTexts)
+        {
+            string id = text.Trim().Length != 0 ? $"map_{mapName}{text}" : $"map_{mapName}_0x{value:x}";
+            string uniqueId = id;
+            string existingText;
+            for (int suffix = 2; mapStringTexts.TryGetValue(uniqueId, out existingText) && existingText != text; suffix++)
+            {
+                uniqueId = id + "_" + suffix.ToString();
+            }
+
+            return uniqueId;
+        }
+
         private static string MakeLegalIdentifier(string name)
         {
             // TODO FIX NOW beef this up.
             name = name.Replace(" ", "");
             name = name.Replace("-", "_");
             return name;
+        }
+
+        // Returns true if name[start, end) is a valid XML name without a colon.
+        private static bool IsNCName(string name, int start, int end)
+        {
+            if (start >= end || !XmlConvert.IsStartNCNameChar(name[start]))
+            {
+                return false;
+            }
+            for (int i = start + 1; i < end; i++)
+            {
+                if (!XmlConvert.IsNCNameChar(name[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Returns true if 'name' is a namespace-prefixed name (prefix:local, both valid XML names), with its prefix.
+        /// Prefixes starting with "xml" are reserved, so they do not count.
+        /// </summary>
+        private static bool TryGetNamePrefix(string name, out string prefix)
+        {
+            prefix = null;
+            int colon = name.IndexOf(':');
+            if (colon <= 0 || colon != name.LastIndexOf(':') || !IsNCName(name, 0, colon) || !IsNCName(name, colon + 1, name.Length))
+            {
+                return false;
+            }
+
+            prefix = name.Substring(0, colon);
+            return !prefix.StartsWith("xml", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void AddNamePrefix(SortedSet<string> prefixes, string name)
+        {
+            string prefix;
+            if (TryGetNamePrefix(name, out prefix))
+            {
+                prefixes.Add(prefix);
+            }
+        }
+
+        /// <summary>
+        /// Returns the namespace prefixes used by the provider's keyword, task and opcode names, other than the ones the
+        /// manifest always declares.  Map names are plain strings in a manifest, so they need no declaration.
+        /// </summary>
+        private static SortedSet<string> GetNamePrefixes(SortedDictionary<ulong, string> keywords, SortedDictionary<int, TaskInfo> tasks)
+        {
+            var prefixes = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var keyword in keywords.Values)
+            {
+                AddNamePrefix(prefixes, keyword);
+            }
+            foreach (var task in tasks.Values)
+            {
+                AddNamePrefix(prefixes, task.Name);
+                if (task.Opcodes != null)
+                {
+                    foreach (var opcode in task.Opcodes.Values)
+                    {
+                        AddNamePrefix(prefixes, opcode);
+                    }
+                }
+            }
+
+            prefixes.Remove("win");
+            prefixes.Remove("xs");
+            prefixes.Remove("xsi");
+            return prefixes;
         }
 
         /// <summary>
@@ -1444,7 +1569,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
 
             // Returns true if [offset, offset + size) lies entirely within a buffer of 'bufferLength' bytes.
-            private static bool ValidateRange(int bufferLength, int offset, long size)
+            internal static bool ValidateRange(int bufferLength, int offset, long size)
             {
                 return bufferLength >= 0 &&
                     offset >= 0 &&
@@ -1456,7 +1581,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Reads a null-terminated Unicode string starting at 'offset' in 'buffer', refusing to read past
             // 'bufferLength'.  An offset of 0 means the string is absent (returns true with a null value); any
             // other offset that is out of range or lacks a terminator within the buffer returns false.
-            private static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
+            internal static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
             {
                 value = null;
                 if (offset == 0)
