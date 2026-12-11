@@ -118,8 +118,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Maps: KEY is the map name, VALUE is the display name for the map attribute
             Dictionary<string, string> enumDisplayNames = new Dictionary<string, string>();
             List<KeyValuePair<string, string>> enumLocalizations = new List<KeyValuePair<string, string>>();
+            // Map strings: KEY is the string id, VALUE is its text (the same strings as enumLocalizations, for lookup)
+            Dictionary<string, string> mapStringTexts = new Dictionary<string, string>(StringComparer.Ordinal);
 
-            // Track emitted string IDs to prevent duplicates in the stringTable
+            // Track emitted string IDs to prevent duplicates in the stringTable (map string IDs are in mapStringTexts)
             HashSet<string> emittedStringIds = new HashSet<string>();
 
             // Any task names used so far 
@@ -399,14 +401,30 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                                 // TDH sets the size to the bytes it used, so pass enumBuffer's full size each time.
                                                 int enumBufferSize = buffSize;
                                                 var hr = TdhGetEventMapInformation(&eventRecord, mapName, enumInfo, ref enumBufferSize);
-                                                if (hr == 0)
+                                                // TDH sets enumBufferSize to the bytes it filled, which bounds every read below: the
+                                                // EVENT_MAP_INFO header and entry array must fit, and so must every name.
+                                                int entryArrayOffset = (int)((byte*)&enumInfo->MapEntryArray - enumBuffer);
+                                                string enumName;
+                                                // We only support manifest enums for now.
+                                                if (hr == 0 && enumBufferSize <= buffSize &&
+                                                    TdhEventParser.ValidateRange(enumBufferSize, 0, entryArrayOffset) &&
+                                                    enumInfo->EntryCount >= 0 &&
+                                                    TdhEventParser.ValidateRange(enumBufferSize, entryArrayOffset, (long)enumInfo->EntryCount * sizeof(EVENT_MAP_ENTRY)) &&
+                                                    (enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP ||
+                                                     enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP) &&
+                                                    TdhEventParser.TryReadMapName(enumInfo, enumBuffer, enumBufferSize, out enumName))
                                                 {
-                                                    // We only support manifest enums for now.  
-                                                    if (enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_VALUEMAP ||
-                                                        enumInfo->Flag == MAP_FLAGS.EVENTMAP_INFO_FLAG_MANIFEST_BITMAP)
+                                                    // Read every entry name first, so that a map with an unreadable entry is skipped whole.
+                                                    EVENT_MAP_ENTRY* mapEntries = &enumInfo->MapEntryArray;
+                                                    var valueNames = new string[enumInfo->EntryCount];
+                                                    bool entriesRead = true;
+                                                    for (int k = 0; k < enumInfo->EntryCount && entriesRead; k++)
                                                     {
-                                                        string enumName = new string((char*)(&enumBuffer[enumInfo->NameOffset]));
+                                                        entriesRead = TdhEventParser.TryReadUnicodeString(enumBuffer, mapEntries[k].NameOffset, enumBufferSize, out valueNames[k]) && valueNames[k] != null;
+                                                    }
 
+                                                    if (entriesRead)
+                                                    {
                                                         // Render map XML using XmlWriter
                                                         var mapSb = new StringBuilder();
                                                         using (var mw = XmlWriter.Create(mapSb, fragmentSettings))
@@ -416,21 +434,28 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                                                     ? "valueMap" : "bitMap");
                                                             mw.WriteAttributeString("name", enumName);
 
-                                                            EVENT_MAP_ENTRY* mapEntries = &enumInfo->MapEntryArray;
                                                             for (int k = 0; k < enumInfo->EntryCount; k++)
                                                             {
                                                                 int value = mapEntries[k].Value;
-                                                                string valueName = new string((char*)(&enumBuffer[mapEntries[k].NameOffset])).Trim();
-                                                                string stringId = $"map_{enumName}{valueName}";
+                                                                // Text that is only whitespace (e.g. TCPIP_Protocol_ValueMap's 0x4) is kept: trimmed
+                                                                // to nothing, its string would have no value, which mc.exe rejects.
+                                                                string valueText = valueNames[k];
+                                                                string valueName = valueText.Trim();
+                                                                if (valueName.Length == 0)
+                                                                {
+                                                                    valueName = valueText;
+                                                                }
+                                                                string stringId = GetMapStringId(enumName, value, valueName, mapStringTexts);
 
                                                                 mw.WriteStartElement("map");
                                                                 mw.WriteAttributeString("value", $"0x{value:x}");
                                                                 mw.WriteAttributeString("message", $"$(string.{stringId})");
                                                                 mw.WriteEndElement();
 
-                                                                if (emittedStringIds.Add(stringId))
+                                                                if (!mapStringTexts.ContainsKey(stringId))
                                                                 {
                                                                     enumLocalizations.Add(new KeyValuePair<string, string>(stringId, valueName));
+                                                                    mapStringTexts.Add(stringId, valueName);
                                                                 }
                                                             }
 
@@ -807,6 +832,24 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             {
                 eventInfos[versionEventInfos[i]->EventDescriptor] = (IntPtr)versionEventInfos[i];
             }
+        }
+
+        /// <summary>
+        /// Returns the string id for the text of a map entry, unique among the ids in 'mapStringTexts' (id to text) that
+        /// hold other text.  The id is built from the text, except for text that is only whitespace: whitespace such as
+        /// a line feed would break the message reference, so that id is built from the entry's value.
+        /// </summary>
+        internal static string GetMapStringId(string mapName, int value, string text, Dictionary<string, string> mapStringTexts)
+        {
+            string id = text.Trim().Length != 0 ? $"map_{mapName}{text}" : $"map_{mapName}_0x{value:x}";
+            string uniqueId = id;
+            string existingText;
+            for (int suffix = 2; mapStringTexts.TryGetValue(uniqueId, out existingText) && existingText != text; suffix++)
+            {
+                uniqueId = id + "_" + suffix.ToString();
+            }
+
+            return uniqueId;
         }
 
         private static string MakeLegalIdentifier(string name)
@@ -1526,7 +1569,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             }
 
             // Returns true if [offset, offset + size) lies entirely within a buffer of 'bufferLength' bytes.
-            private static bool ValidateRange(int bufferLength, int offset, long size)
+            internal static bool ValidateRange(int bufferLength, int offset, long size)
             {
                 return bufferLength >= 0 &&
                     offset >= 0 &&
@@ -1538,7 +1581,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             // Reads a null-terminated Unicode string starting at 'offset' in 'buffer', refusing to read past
             // 'bufferLength'.  An offset of 0 means the string is absent (returns true with a null value); any
             // other offset that is out of range or lacks a terminator within the buffer returns false.
-            private static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
+            internal static unsafe bool TryReadUnicodeString(byte* buffer, int offset, int bufferLength, out string value)
             {
                 value = null;
                 if (offset == 0)

@@ -720,5 +720,57 @@ namespace TraceEventTests
         private static readonly int EventPropertyInfoSize = Marshal.SizeOf(typeof(RegisteredTraceEventParser.EVENT_PROPERTY_INFO));
         private static readonly int EventMapInfoEntryArrayOffset = (int)Marshal.OffsetOf(typeof(RegisteredTraceEventParser.EVENT_MAP_INFO), "MapEntryArray");
         private static readonly int EventMapEntrySize = Marshal.SizeOf(typeof(RegisteredTraceEventParser.EVENT_MAP_ENTRY));
+
+        /// <summary>
+        /// Test that no localized string is empty, which mc.exe rejects, and that every map entry's message reference
+        /// resolves to its text.  Microsoft-Windows-TCPIP's TCPIP_Protocol_ValueMap has an entry whose text is only spaces.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_KeepsWhitespaceMapText()
+        {
+            string manifest = RegisteredTraceEventParser.GetManifestForRegisteredProvider("Microsoft-Windows-TCPIP");
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(manifest);
+            var nsmgr = new XmlNamespaceManager(xmlDoc.NameTable);
+            nsmgr.AddNamespace("e", "http://schemas.microsoft.com/win/2004/08/events");
+
+            var strings = new Dictionary<string, string>();
+            foreach (XmlElement stringNode in xmlDoc.SelectNodes("//e:stringTable/e:string", nsmgr))
+            {
+                Assert.False(stringNode.GetAttribute("value").Length == 0, $"String '{stringNode.GetAttribute("id")}' is empty");
+                strings[stringNode.GetAttribute("id")] = stringNode.GetAttribute("value");
+            }
+
+            int whitespaceTexts = 0;
+            foreach (XmlElement mapNode in xmlDoc.SelectNodes("//e:maps/*/e:map", nsmgr))
+            {
+                Match reference = Regex.Match(mapNode.GetAttribute("message"), @"^\$\(string\.(.*)\)$");
+                Assert.True(reference.Success && strings.ContainsKey(reference.Groups[1].Value),
+                    $"Map entry {mapNode.GetAttribute("value")} has an unresolved message '{mapNode.GetAttribute("message")}'");
+                if (strings[reference.Groups[1].Value].Trim().Length == 0)
+                {
+                    whitespaceTexts++;
+                }
+            }
+
+            Assert.True(whitespaceTexts > 0, "Expected a map entry whose text is only whitespace");
+        }
+
+        [Fact]
+        public void GetMapStringId_KeepsWhitespaceOutOfTheId()
+        {
+            var localizations = new Dictionary<string, string>();
+
+            // Text that is only whitespace, including a line feed, gets an id from the entry's value.
+            string whitespaceId = RegisteredTraceEventParser.GetMapStringId("Protocol", 4, " \n ", localizations);
+            Assert.Equal("map_Protocol_0x4", whitespaceId);
+            localizations.Add(whitespaceId, " \n ");
+
+            // Other text keeps its id, unless that id already holds different text.
+            Assert.Equal("map_ProtocolTCP", RegisteredTraceEventParser.GetMapStringId("Protocol", 6, "TCP", localizations));
+            Assert.Equal("map_Protocol_0x4_2", RegisteredTraceEventParser.GetMapStringId("Protocol", 7, "_0x4", localizations));
+            Assert.Equal("map_Protocol_0x4", RegisteredTraceEventParser.GetMapStringId("Protocol", 4, " \n ", localizations));
+        }
     }
 }
