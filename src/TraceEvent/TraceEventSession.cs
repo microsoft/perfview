@@ -3095,6 +3095,15 @@ namespace Microsoft.Diagnostics.Tracing.Session
         #region private
 
         /// <summary>
+        /// Returns the levels a provider's manifest declares, including the standard ones it uses.  Only works if the
+        /// provider has published its manifest to the operating system.
+        /// </summary>
+        internal static List<ProviderDataItem> GetProviderLevels(Guid providerGuid)
+        {
+            return GetProviderFields(providerGuid, TraceEventNativeMethods.EVENT_FIELD_TYPE.EventLevelInformation);
+        }
+
+        /// <summary>
         /// Returns a list of TRACE_ENABLE_INFO structures that tell about each session (what keywords and level they are
         /// set to, for the provider associated with 'providerGuid'.  If 'processId != 0, then only providers in that process
         /// are returned.
@@ -3158,22 +3167,38 @@ namespace Microsoft.Diagnostics.Tracing.Session
 
             Debug.Assert(hr == 122);     // ERROR_INSUFFICIENT_BUFFER
 
-            var buffer = stackalloc byte[buffSize];
-            var fieldsDesc = (TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY*)buffer;
-            hr = TraceEventNativeMethods.TdhEnumerateProviderFieldInformation(ref providerGuid, fieldType, fieldsDesc, ref buffSize);
-            if (hr != 0)
+            // TDH sets the size, so the buffer is on the heap rather than the thread's stack.
+            var buffer = new byte[buffSize];
+            fixed (byte* pBuffer = buffer)
             {
-                throw new InvalidOperationException("Provider with ID " + providerGuid.ToString() + " not found.");
-            }
+                var fieldsDesc = (TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY*)pBuffer;
+                hr = TraceEventNativeMethods.TdhEnumerateProviderFieldInformation(ref providerGuid, fieldType, fieldsDesc, ref buffSize);
+                if (hr != 0)
+                {
+                    throw new InvalidOperationException("Provider with ID " + providerGuid.ToString() + " not found.");
+                }
 
-            var fields = (TraceEventNativeMethods.PROVIDER_FIELD_INFO*)&fieldsDesc[1];
-            for (int i = 0; i < fieldsDesc->NumberOfElements; i++)
-            {
-                var field = new ProviderDataItem();
-                field.Name = new string((char*)&buffer[fields[i].NameOffset]);
-                field.Description = new string((char*)&buffer[fields[i].DescriptionOffset]);
-                field.Value = fields[i].Value;
-                ret.Add(field);
+                // The header and every entry must be in the bytes TDH returned (at most the buffer's size).
+                int filledSize = Math.Min(buffSize, buffer.Length);
+                int headerSize = sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFOARRAY);
+                if (!RegisteredTraceEventParser.TdhEventParser.ValidateRange(filledSize, 0, headerSize) ||
+                    !RegisteredTraceEventParser.TdhEventParser.ValidateRange(filledSize, headerSize, (long)fieldsDesc->NumberOfElements * sizeof(TraceEventNativeMethods.PROVIDER_FIELD_INFO)))
+                {
+                    return ret;
+                }
+
+                var fields = (TraceEventNativeMethods.PROVIDER_FIELD_INFO*)&fieldsDesc[1];
+                for (int i = 0; i < fieldsDesc->NumberOfElements; i++)
+                {
+                    var field = new ProviderDataItem();
+                    // An offset of 0 means there is no string (the buffer starts with the element count), and a string that
+                    // is not within the buffer is treated the same way.
+                    string name, description;
+                    field.Name = RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(pBuffer, fields[i].NameOffset, filledSize, out name) && name != null ? name : string.Empty;
+                    field.Description = RegisteredTraceEventParser.TdhEventParser.TryReadUnicodeString(pBuffer, fields[i].DescriptionOffset, filledSize, out description) && description != null ? description : string.Empty;
+                    field.Value = fields[i].Value;
+                    ret.Add(field);
+                }
             }
 
             return ret;
