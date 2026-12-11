@@ -22,6 +22,17 @@
       <group targetFramework=".NETStandard2.0">
         <dependency id="Azure.Identity" version="$AzureIdentityVersion$" />
         <dependency id="Microsoft.IdentityModel.JsonWebTokens" version="$MicrosoftIdentityModelJsonWebTokensVersion$" />
+        <dependency id="System.Text.Json" version="$SystemTextJsonVersion$" />
+      </group>
+      <group targetFramework=".NETStandard2.1">
+        <dependency id="Azure.Identity" version="$AzureIdentityVersion$" />
+        <dependency id="Microsoft.IdentityModel.JsonWebTokens" version="$MicrosoftIdentityModelJsonWebTokensVersion$" />
+        <dependency id="System.Text.Json" version="$SystemTextJsonVersion$" />
+      </group>
+      <group targetFramework="net8.0">
+        <dependency id="Azure.Identity" version="$AzureIdentityVersion$" />
+        <dependency id="Microsoft.IdentityModel.JsonWebTokens" version="$MicrosoftIdentityModelJsonWebTokensVersion$" />
+        <dependency id="System.Text.Json" version="$SystemTextJsonVersion$" />
       </group>
     </dependencies>
   </metadata>
@@ -30,6 +41,10 @@
     <!-- Built libraries -->
     <file src="$OutDir$netstandard2.0\Microsoft.Diagnostics.Tracing.TraceEvent.SymbolsAuthentication.dll" target="lib\netstandard2.0" />
     <file src="$OutDir$netstandard2.0\Microsoft.Diagnostics.Tracing.TraceEvent.SymbolsAuthentication.pdb" target="lib\netstandard2.0" />
+    <file src="$OutDir$netstandard2.1\Microsoft.Diagnostics.Tracing.TraceEvent.SymbolsAuthentication.dll" target="lib\netstandard2.1" />
+    <file src="$OutDir$netstandard2.1\Microsoft.Diagnostics.Tracing.TraceEvent.SymbolsAuthentication.pdb" target="lib\netstandard2.1" />
+    <file src="$OutDir$net8.0\Microsoft.Diagnostics.Tracing.TraceEvent.SymbolsAuthentication.dll" target="lib\net8.0" />
+    <file src="$OutDir$net8.0\Microsoft.Diagnostics.Tracing.TraceEvent.SymbolsAuthentication.pdb" target="lib\net8.0" />
   </files>
 
 </package>

@@ -2,7 +2,7 @@
 <Project Sdk="Microsoft.NET.Sdk"> 
 
   <PropertyGroup>
-    <TargetFrameworks>netstandard2.0</TargetFrameworks>
+    <TargetFrameworks>netstandard2.0;netstandard2.1;net8.0</TargetFrameworks>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -35,6 +35,7 @@
       <NuspecProperties>$(NuspecProperties);Configuration=$(Configuration)</NuspecProperties>
       <NuspecProperties>$(NuspecProperties);version=$(InformationalVersion)</NuspecProperties>
       <NuspecProperties>$(NuspecProperties);OutDir=$(OutputPath)</NuspecProperties>
+      <NuspecProperties>$(NuspecProperties);SystemTextJsonVersion=$(SystemTextJsonVersion)</NuspecProperties>
       <NuSpecProperties>$(NuspecProperties);AzureIdentityVersion=$(AzureIdentityVersion)</NuSpecProperties>
       <NuSpecProperties>$(NuspecProperties);MicrosoftIdentityModelJsonWebTokensVersion=$(MicrosoftIdentityModelJsonWebTokensVersion)</NuSpecProperties>
     </PropertyGroup>
@@ -45,6 +46,7 @@
   <Target Name="SetPackageVersionPropertiesFromResolvedReferences" BeforeTargets="GenerateNuspec;SetNuspecProperties">
     <PropertyGroup>
       <!-- Extract package versions from PackageVersion items defined in Directory.Packages.props -->
+      <SystemTextJsonVersion>@(PackageVersion->WithMetadataValue('Identity', 'System.Text.Json')->'%(Version)')</SystemTextJsonVersion>
       <AzureIdentityVersion>@(PackageVersion->WithMetadataValue('Identity', 'Azure.Identity')->'%(Version)')</AzureIdentityVersion>
       <MicrosoftIdentityModelJsonWebTokensVersion>@(PackageVersion->WithMetadataValue('Identity', 'Microsoft.IdentityModel.JsonWebTokens')->'%(Version)')</MicrosoftIdentityModelJsonWebTokensVersion>
     </PropertyGroup>

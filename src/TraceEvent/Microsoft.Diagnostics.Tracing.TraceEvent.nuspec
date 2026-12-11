@@ -30,6 +30,28 @@
 
     <dependencies>
       <group targetFramework=".NETStandard2.0">
+        <dependency id="Microsoft.Bcl.HashCode" version="$MicrosoftBclHashCodeVersion$" />
+        <dependency id="System.IO.Hashing" version="$SystemIOHashingVersion$" />
+        <dependency id="Microsoft.Win32.Registry" version="$MicrosoftWin32RegistryVersion$" />
+        <dependency id="System.Collections.Immutable" version="$SystemCollectionsImmutableVersion$" />
+        <dependency id="System.Reflection.Metadata" version="$SystemReflectionMetadataVersion$" />
+        <dependency id="System.Reflection.TypeExtensions" version="$SystemReflectionTypeExtensionsVersion$" />
+        <dependency id="System.Runtime.CompilerServices.Unsafe" version="$SystemRuntimeCompilerServicesUnsafeVersion$" />
+        <dependency id="Microsoft.Diagnostics.NETCore.Client" version="$MicrosoftDiagnosticsNETCoreClientVersion$" />
+        <dependency id="System.Text.Json" version="$SystemTextJsonVersion$" />
+      </group>
+      <group targetFramework=".NETStandard2.1">
+        <dependency id="System.IO.Hashing" version="$SystemIOHashingVersion$" />
+        <dependency id="Microsoft.Win32.Registry" version="$MicrosoftWin32RegistryVersion$" />
+        <dependency id="System.Collections.Immutable" version="$SystemCollectionsImmutableVersion$" />
+        <dependency id="System.Reflection.Metadata" version="$SystemReflectionMetadataVersion$" />
+        <dependency id="System.Reflection.TypeExtensions" version="$SystemReflectionTypeExtensionsVersion$" />
+        <dependency id="System.Runtime.CompilerServices.Unsafe" version="$SystemRuntimeCompilerServicesUnsafeVersion$" />
+        <dependency id="Microsoft.Diagnostics.NETCore.Client" version="$MicrosoftDiagnosticsNETCoreClientVersion$" />
+        <dependency id="System.Text.Json" version="$SystemTextJsonVersion$" />
+      </group>
+      <group targetFramework="net8.0">
+        <dependency id="System.IO.Hashing" version="$SystemIOHashingVersion$" />
         <dependency id="Microsoft.Win32.Registry" version="$MicrosoftWin32RegistryVersion$" />
         <dependency id="System.Collections.Immutable" version="$SystemCollectionsImmutableVersion$" />
         <dependency id="System.Reflection.Metadata" version="$SystemReflectionMetadataVersion$" />
@@ -70,6 +92,22 @@
     <!-- Support Dlls -->
     <file src="$OutDir$netstandard2.0\Dia2Lib.dll" target="lib\netstandard2.0" />
     <file src="$OutDir$netstandard2.0\TraceReloggerLib.dll" target="lib\netstandard2.0" />
+
+    <!-- netstandard2.1 managed libraries -->
+    <file src="$OutDir$netstandard2.1\Microsoft.Diagnostics.Tracing.TraceEvent.dll" target="lib\netstandard2.1" />
+    <file src="$OutDir$netstandard2.1\Microsoft.Diagnostics.Tracing.TraceEvent.xml" target="lib\netstandard2.1" />
+    <file src="$OutDir$netstandard2.1\Microsoft.Diagnostics.Tracing.TraceEvent.pdb" target="lib\netstandard2.1" />
+    <file src="$OutDir$netstandard2.1\Microsoft.Diagnostics.FastSerialization.dll" target="lib\netstandard2.1" />
+    <file src="$OutDir$netstandard2.1\Microsoft.Diagnostics.FastSerialization.xml" target="lib\netstandard2.1" />
+    <file src="$OutDir$netstandard2.1\Microsoft.Diagnostics.FastSerialization.pdb" target="lib\netstandard2.1" />
+
+    <!-- net8.0 managed libraries -->
+    <file src="$OutDir$net8.0\Microsoft.Diagnostics.Tracing.TraceEvent.dll" target="lib\net8.0" />
+    <file src="$OutDir$net8.0\Microsoft.Diagnostics.Tracing.TraceEvent.xml" target="lib\net8.0" />
+    <file src="$OutDir$net8.0\Microsoft.Diagnostics.Tracing.TraceEvent.pdb" target="lib\net8.0" />
+    <file src="$OutDir$net8.0\Microsoft.Diagnostics.FastSerialization.dll" target="lib\net8.0" />
+    <file src="$OutDir$net8.0\Microsoft.Diagnostics.FastSerialization.xml" target="lib\net8.0" />
+    <file src="$OutDir$net8.0\Microsoft.Diagnostics.FastSerialization.pdb" target="lib\net8.0" />
 
     <!-- Source code (All Frameworks *) -->
     <file exclude="obj\**\*.cs;bin\**\*.cs;TraceEvent.Tests\**\*.cs;Ctf\CtfTracing.Tests\**\*.cs" src="**\*.cs" target="src" />

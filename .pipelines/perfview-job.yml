@@ -27,6 +27,9 @@ steps:
     msbuildArguments: '/p:SourceLinkRepositoryUrl=${{ parameters.sourceLinkRepositoryUrl }} /p:SourceLinkRevisionId=${{ parameters.sourceLinkRevisionId }}'
     configuration: ${{ parameters.flavor }}
 
+- script: python eng/verify-multitarget-packages.py src/TraceEvent/bin/${{ parameters.flavor }} src/SymbolsAuth/bin/${{ parameters.flavor }}
+  displayName: 'Verify multi-target NuGet packages'
+
 - task: VisualStudioTestPlatformInstaller@1
   displayName: 'Install VS Test'
   inputs:
