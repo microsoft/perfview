@@ -463,6 +463,132 @@ namespace TraceEventTests
         }
 
         /// <summary>
+        /// Test that with GenerateValidManifest, events use winmeta.xml's names for its opcodes (0-9 and 240-255), which
+        /// the provider does not declare.  Microsoft-Windows-Spell-Checking uses win:Receive (240).
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_UsesWinmetaOpcodeNames()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-Windows-Spell-Checking", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+
+            foreach (XmlElement opcode in manifest.SelectNodes("//e:opcodes/e:opcode", nsmgr))
+            {
+                int value = int.Parse(opcode.GetAttribute("value"));
+                Assert.True(10 <= value && value <= 239, $"Opcode '{opcode.GetAttribute("name")}' with value {value} is declared");
+            }
+            Assert.NotEmpty(manifest.SelectNodes("//e:events/e:event[@opcode='win:Receive']", nsmgr).Cast<XmlElement>());
+        }
+
+        /// <summary>
+        /// Test that with GenerateValidManifest, event levels use winmeta.xml's names and the provider's own levels are
+        /// declared.  Microsoft-Windows-TCPIP defines TcpSummary (16) and TcpIpPerPacket (17); Microsoft-JScript has
+        /// events at level 0, which winmeta.xml calls win:LogAlways.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_DeclaresEventLevels()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument tcpip = LoadManifest("Microsoft-Windows-TCPIP", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+            var declaredLevels = new Dictionary<string, string>();
+            foreach (XmlElement level in tcpip.SelectNodes("//e:levels/e:level", nsmgr))
+            {
+                declaredLevels[level.GetAttribute("name")] = level.GetAttribute("value");
+            }
+            Assert.Equal("16", declaredLevels["TcpSummary"]);
+            Assert.Equal("17", declaredLevels["TcpIpPerPacket"]);
+            Assert.NotEmpty(tcpip.SelectNodes("//e:events/e:event[@level='TcpSummary']", nsmgr).Cast<XmlElement>());
+
+            XmlDocument jscript = LoadManifest("Microsoft-JScript", ManifestGenerationOptions.GenerateValidManifest, out nsmgr);
+            Assert.NotEmpty(jscript.SelectNodes("//e:events/e:event[@level='win:LogAlways']", nsmgr).Cast<XmlElement>());
+        }
+
+        /// <summary>
+        /// Test that without GenerateValidManifest, level 0 keeps the name it has always had (win:Always), which
+        /// readers of existing manifests may depend on.  Microsoft-JScript has events at level 0.
+        /// </summary>
+        [WindowsFact]
+        public void GetManifestForRegisteredProvider_KeepsLevelNamesWithoutGenerateValidManifest()
+        {
+            XmlNamespaceManager nsmgr;
+            XmlDocument manifest = LoadManifest("Microsoft-JScript", ManifestGenerationOptions.None, out nsmgr);
+
+            Assert.NotEmpty(manifest.SelectNodes("//e:events/e:event[@level='win:Always']", nsmgr).Cast<XmlElement>());
+            Assert.Empty(manifest.SelectNodes("//e:levels", nsmgr).Cast<XmlElement>());
+        }
+
+        [Fact]
+        public void GetLevelName_NamesUndeclaredLevels()
+        {
+            var providerLevels = new SortedDictionary<int, KeyValuePair<string, string>>();
+            var levelNames = new HashSet<string>();
+
+            // winmeta.xml's levels (0-15) keep its names and are not declared.
+            Assert.Equal("win:LogAlways", RegisteredTraceEventParser.GetLevelName(providerLevels, levelNames, 0));
+            Assert.Equal("win:ReservedLevel15", RegisteredTraceEventParser.GetLevelName(providerLevels, levelNames, 15));
+            Assert.Empty(providerLevels);
+
+            // A level the provider does not declare is declared as level_<value>, unique among the level names.
+            levelNames.Add("level_20");
+            Assert.Equal("level_20_20", RegisteredTraceEventParser.GetLevelName(providerLevels, levelNames, 20));
+            Assert.Equal("level_20_20", providerLevels[20].Key);
+            Assert.Equal("level_20_20", RegisteredTraceEventParser.GetLevelName(providerLevels, levelNames, 20));
+        }
+
+        [Fact]
+        public void WinmetaNames_MatchesWinmetaXml()
+        {
+            // The test project copies src\related\EventRegister\winmeta.xml to inputs\winmeta.xml.
+            var winmeta = new XmlDocument();
+            winmeta.Load(Path.Combine(AppContext.BaseDirectory, "inputs", "winmeta.xml"));
+            var opcodes = new Dictionary<int, string>();
+            foreach (XmlElement opcode in winmeta.SelectNodes("//*[local-name()='opcode']"))
+            {
+                opcodes.Add(int.Parse(opcode.GetAttribute("value")), opcode.GetAttribute("name"));
+            }
+            var levels = new Dictionary<int, string>();
+            foreach (XmlElement level in winmeta.SelectNodes("//*[local-name()='level']"))
+            {
+                levels.Add(int.Parse(level.GetAttribute("value")), level.GetAttribute("name"));
+            }
+            Assert.NotEmpty(opcodes);
+            Assert.NotEmpty(levels);
+
+            for (int value = -1; value <= byte.MaxValue + 1; value++)
+            {
+                string name;
+                Assert.Equal(opcodes.TryGetValue(value, out name) ? name : null, WinmetaNames.GetOpcodeName(value));
+                Assert.Equal(levels.TryGetValue(value, out name) ? name : null, WinmetaNames.GetLevelName(value));
+            }
+        }
+
+        [Fact]
+        public void MakeLegalName_KeepsThePrefixAsWritten()
+        {
+            // A valid prefix keeps its spelling, so acme-etw and acme_etw stay distinct; the rest of the name is cleaned.
+            Assert.Equal("acme-etw:Detail_A", RegisteredTraceEventParser.MakeLegalName("acme-etw:Detail-A"));
+            Assert.Equal("acme_etw:DetailA", RegisteredTraceEventParser.MakeLegalName("acme_etw:Detail A"));
+
+            // Spaces are removed before the prefix is checked (TDH can report a display name such as "Task ID: Open").
+            Assert.Equal("TaskID:Open", RegisteredTraceEventParser.MakeLegalName("Task ID: Open"));
+
+            // A ':' that does not follow a valid prefix becomes '_'.
+            Assert.Equal("_1acme_Detail", RegisteredTraceEventParser.MakeLegalName("1acme:Detail"));
+            Assert.Equal("Events__Open", RegisteredTraceEventParser.MakeLegalName("Events::Open"));
+            Assert.Equal("xmlns_Detail", RegisteredTraceEventParser.MakeLegalName("xmlns:Detail"));
+            Assert.Equal("Detail_A", RegisteredTraceEventParser.MakeLegalName("Detail-A"));
+
+            // Other characters a name cannot contain become '_', and a name cannot start with a digit.
+            Assert.Equal("Dynamicmemory_SLP_", RegisteredTraceEventParser.MakeLegalName("Dynamic memory (SLP)"));
+            Assert.Equal("MidiRT:PerformI_O", RegisteredTraceEventParser.MakeLegalName("MidiRT: Perform I/O"));
+            Assert.Equal("acme:_2D", RegisteredTraceEventParser.MakeLegalName("acme:2D"));
+            Assert.Equal("_2D_Create", RegisteredTraceEventParser.MakeLegalName("2D: Create"));
+
+            // Nothing usable left gives "", so the caller can use a generated name.
+            Assert.Equal("", RegisteredTraceEventParser.MakeLegalName(" "));
+        }
+
+        /// <summary>
         /// Test that events sharing an Id and Version keep their own fields. Kerberos event 13 is two Event Log
         /// message ids, 0x0000000D and 0x8000000D, that differ only in the severity bits.
         /// </summary>

@@ -3095,6 +3095,15 @@ namespace Microsoft.Diagnostics.Tracing.Session
         #region private
 
         /// <summary>
+        /// Returns the levels a provider's manifest declares, including the standard ones it uses.  Only works if the
+        /// provider has published its manifest to the operating system.
+        /// </summary>
+        internal static List<ProviderDataItem> GetProviderLevels(Guid providerGuid)
+        {
+            return GetProviderFields(providerGuid, TraceEventNativeMethods.EVENT_FIELD_TYPE.EventLevelInformation);
+        }
+
+        /// <summary>
         /// Returns a list of TRACE_ENABLE_INFO structures that tell about each session (what keywords and level they are
         /// set to, for the provider associated with 'providerGuid'.  If 'processId != 0, then only providers in that process
         /// are returned.

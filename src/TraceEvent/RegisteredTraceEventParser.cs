@@ -204,10 +204,16 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         continue;
                     }
 
-                    // In a valid manifest, a keyword without a name is named below.
-                    keywords[keywordItem.Value] = validManifest && keywordItem.Name.Length == 0
-                        ? null
-                        : MakeLegalIdentifier(keywordItem.Name);
+                    // In a valid manifest, a keyword without a usable name is named below.
+                    if (validManifest)
+                    {
+                        string keywordName = MakeLegalName(keywordItem.Name);
+                        keywords[keywordItem.Value] = keywordName.Length != 0 ? keywordName : null;
+                    }
+                    else
+                    {
+                        keywords[keywordItem.Value] = MakeLegalIdentifier(keywordItem.Name);
+                    }
 
                     // TDH appends a space to the message.
                     string keywordMessage = keywordItem.Description.Trim();
@@ -229,15 +235,61 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 {
                     if (keywords[mask] != null)
                     {
-                        keywords[mask] = MakeUniqueKeywordName(keywords[mask], mask, keywordNameSet);
+                        keywords[mask] = MakeUniqueName(keywords[mask], mask.ToString("x"), keywordNameSet);
                     }
                 }
                 foreach (var mask in masks)
                 {
                     if (keywords[mask] == null)
                     {
-                        keywords[mask] = MakeUniqueKeywordName("keyword_" + mask.ToString("x"), mask, keywordNameSet);
+                        keywords[mask] = MakeUniqueName("keyword_" + mask.ToString("x"), mask.ToString("x"), keywordNameSet);
                     }
+                }
+            }
+
+            // In a valid manifest, the levels the provider declares itself (16 and above; winmeta.xml defines 0-15), and
+            // any other level an event uses (see GetLevelName).  KEY is the level, VALUE is its name and message.  Level
+            // names are unique: the provider's names are taken first, then a level without one is named level_<value>.
+            SortedDictionary<int, KeyValuePair<string, string>> providerLevels = new SortedDictionary<int, KeyValuePair<string, string>>();
+            HashSet<string> levelNameSet = new HashSet<string>();
+            if (validManifest)
+            {
+                List<ProviderDataItem> levelItems;
+                try
+                {
+                    levelItems = TraceEventProviders.GetProviderLevels(providerGuid);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Without the provider's levels, its events' levels get generated names.
+                    levelItems = new List<ProviderDataItem>();
+                }
+
+                var unnamedLevels = new List<KeyValuePair<int, string>>();
+                foreach (var levelItem in levelItems)
+                {
+                    if (levelItem.Value < 16 || byte.MaxValue < levelItem.Value)
+                    {
+                        continue;
+                    }
+
+                    int levelValue = (int)levelItem.Value;
+                    // TDH appends a space to the message.
+                    string levelMessage = levelItem.Description.Trim();
+                    string levelName = MakeLegalName(levelItem.Name);
+                    if (levelName.Length == 0)
+                    {
+                        unnamedLevels.Add(new KeyValuePair<int, string>(levelValue, levelMessage));
+                        continue;
+                    }
+
+                    levelName = MakeUniqueName(levelName, levelValue.ToString(), levelNameSet);
+                    providerLevels[levelValue] = new KeyValuePair<string, string>(levelName, levelMessage.Length != 0 ? levelMessage : levelName);
+                }
+                foreach (var unnamedLevel in unnamedLevels)
+                {
+                    string levelName = MakeUniqueName("level_" + unnamedLevel.Key.ToString(), unnamedLevel.Key.ToString(), levelNameSet);
+                    providerLevels[unnamedLevel.Key] = new KeyValuePair<string, string>(levelName, unnamedLevel.Value.Length != 0 ? unnamedLevel.Value : levelName);
                 }
             }
 
@@ -375,7 +427,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                 string taskText = ReadEventInfoString(eventInfoBuff, eventInfo->TaskNameOffset, eventInfoLength);
                                 if (taskFieldName != null)
                                 {
-                                    taskName = MakeLegalIdentifier(taskFieldName);
+                                    taskName = MakeLegalName(taskFieldName);
+                                    if (taskName.Length == 0)
+                                    {
+                                        taskName = null;
+                                    }
                                 }
 
                                 // The task's display text is its message, not its name, which it need not be valid as.
@@ -452,26 +508,32 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     opcodeMessage = opcodeText.Trim();
                                 }
 
+                                // In a valid manifest, a name with no characters a name can have is no name.
                                 if (opcodeFieldName != null)
                                 {
-                                    opcodeName = MakeLegalIdentifier(opcodeFieldName);
-                                    hasOpcodeName = true;
+                                    opcodeName = MakeLegalName(opcodeFieldName);
+                                    hasOpcodeName = opcodeName.Length != 0;
                                 }
                                 else if (opcodeText != null && !(validManifest && providerOpcode))
                                 {
                                     // In a valid manifest, a provider opcode's display text is its message, not its name.
-                                    opcodeName = MakeLegalIdentifier(opcodeText);
-                                    hasOpcodeName = true;
+                                    opcodeName = validManifest ? MakeLegalName(opcodeText) : MakeLegalIdentifier(opcodeText);
+                                    hasOpcodeName = !validManifest || opcodeName.Length != 0;
                                 }
-                                else
+
+                                if (!hasOpcodeName)
                                 {
                                     opcodeName = "opcode_" + eventInfo->EventDescriptor.Opcode.ToString();
                                 }
                             }
 
+                            // In a valid manifest, an opcode winmeta.xml defines (0-9 and 240-255) is referred to by winmeta.xml's
+                            // name and not declared, so it is not one of the provider's opcode names.
+                            string winmetaOpcodeName = validManifest ? WinmetaNames.GetOpcodeName(eventInfo->EventDescriptor.Opcode) : null;
+
                             // Ensure opcode name is unique.  
                             int opcodeNumForName;
-                            if (opcodeNames.TryGetValue(opcodeName, out opcodeNumForName) && opcodeNumForName != eventInfo->EventDescriptor.Opcode)
+                            if (winmetaOpcodeName == null && opcodeNames.TryGetValue(opcodeName, out opcodeNumForName) && opcodeNumForName != eventInfo->EventDescriptor.Opcode)
                             {
                                 // If we did not find a name, use 'opcode and the disambiguator
                                 if (!hasOpcodeName)
@@ -489,7 +551,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                                     opcodeName = opcodeName + "_" + eventInfo->EventDescriptor.Opcode.ToString();
                                 }
                             }
-                            opcodeNames[opcodeName] = eventInfo->EventDescriptor.Opcode;
+                            if (winmetaOpcodeName == null)
+                            {
+                                opcodeNames[opcodeName] = eventInfo->EventDescriptor.Opcode;
+                            }
 
                             // And event name 
                             string eventName;
@@ -579,7 +644,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             // An event written with its message id has its opcode in the id.
                             if (eventInfo->EventDescriptor.Opcode != 0 && !messageIdValue)
                             {
-                                if (eventInfo->EventDescriptor.Opcode < 10)       // It is a reserved opcode.  
+                                if (winmetaOpcodeName != null)
+                                {
+                                    opcodeId = winmetaOpcodeName;
+                                }
+                                else if (eventInfo->EventDescriptor.Opcode < 10)       // It is a reserved opcode.  
                                 {
                                     // For some reason opcodeName does not have the underscore, which we need. 
                                     if (eventInfo->EventDescriptor.Opcode == (byte)TraceEventOpcode.DataCollectionStart)
@@ -620,7 +689,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                             
                             // TODO handle cases outside standard levels 
                             string level = null;
-                            if ((int)TraceEventLevel.Always <= eventInfo->EventDescriptor.Level && eventInfo->EventDescriptor.Level <= (int)TraceEventLevel.Verbose)
+                            if (validManifest)
+                            {
+                                level = GetLevelName(providerLevels, levelNameSet, eventInfo->EventDescriptor.Level);
+                            }
+                            else if ((int)TraceEventLevel.Always <= eventInfo->EventDescriptor.Level && eventInfo->EventDescriptor.Level <= (int)TraceEventLevel.Verbose)
                             {
                                 var asLevel = (TraceEventLevel)eventInfo->EventDescriptor.Level;
                                 level = "win:" + asLevel;
@@ -870,12 +943,12 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 writer.WriteAttributeString("xmlns", "xsi", null, "http://www.w3.org/2001/XMLSchema-instance");
                 writer.WriteAttributeString("xmlns", "win", null, "http://manifests.microsoft.com/win/2004/08/windows/events");
 
-                // A provider's keyword, task and opcode names can have a namespace prefix (e.g. ut:TcpipEndpoint).  Its own
-                // manifest declared the prefix, but TDH keeps only the name, so a valid manifest declares each prefix again
-                // with a placeholder namespace.
+                // A provider's keyword, task, opcode and level names can have a namespace prefix (e.g. ut:TcpipEndpoint).
+                // Its own manifest declared the prefix, but TDH keeps only the name, so a valid manifest declares each
+                // prefix again with a placeholder namespace.
                 if (validManifest)
                 {
-                    foreach (var prefix in GetNamePrefixes(keywords.Values, tasks, providerOpcodes))
+                    foreach (var prefix in GetNamePrefixes(keywords.Values, tasks, providerOpcodes, providerLevels))
                     {
                         writer.WriteAttributeString("xmlns", prefix, null, "urn:unknown-namespace:" + prefix);
                     }
@@ -895,6 +968,27 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
 
                 // Collect localized strings
                 List<KeyValuePair<string, string>> localizedStrings = new List<KeyValuePair<string, string>>();
+
+                // Levels.  Only a valid manifest has any (winmeta.xml's are not declared).
+                if (providerLevels.Count > 0)
+                {
+                    writer.WriteStartElement("levels");
+                    foreach (var levelValue in providerLevels)
+                    {
+                        string stringId = $"level_{levelValue.Value.Key}";
+                        writer.WriteStartElement("level");
+                        writer.WriteAttributeString("name", levelValue.Value.Key);
+                        writer.WriteAttributeString("value", levelValue.Key.ToString());
+                        writer.WriteAttributeString("message", $"$(string.{stringId})");
+                        writer.WriteEndElement();
+
+                        if (emittedStringIds.Add(stringId))
+                        {
+                            localizedStrings.Add(new KeyValuePair<string, string>(stringId, levelValue.Value.Value));
+                        }
+                    }
+                    writer.WriteEndElement(); // levels
+                }
 
                 // Keywords
                 if (keywords.Count > 0)
@@ -1189,11 +1283,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         }
 
         /// <summary>
-        /// Returns the namespace prefixes used by the provider's keyword, task and opcode names, other than the ones the
-        /// manifest always declares.
+        /// Returns the namespace prefixes used by the provider's keyword, task, opcode and level names, other than the ones
+        /// the manifest always declares.
         /// </summary>
         private static SortedSet<string> GetNamePrefixes(IEnumerable<string> keywordNames, SortedDictionary<int, TaskInfo> tasks,
-            SortedDictionary<int, OpcodeInfo> providerOpcodes)
+            SortedDictionary<int, OpcodeInfo> providerOpcodes, SortedDictionary<int, KeyValuePair<string, string>> providerLevels)
         {
             var prefixes = new SortedSet<string>(StringComparer.Ordinal);
             foreach (var keyword in keywordNames)
@@ -1214,6 +1308,10 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
             foreach (var opcode in providerOpcodes.Values)
             {
                 AddNamePrefix(prefixes, opcode.Name);
+            }
+            foreach (var level in providerLevels.Values)
+            {
+                AddNamePrefix(prefixes, level.Key);
             }
 
             prefixes.Remove("win");
@@ -1306,6 +1404,55 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         }
 
         /// <summary>
+        /// Returns a keyword, task, opcode or level name usable in a valid manifest.  Spaces are removed.  A namespace
+        /// prefix (e.g. "wls:Verbose10") is then kept as written and declared (see GetNamePrefixes), and only the rest of
+        /// the name is cleaned (see MakeNCName); otherwise the whole name is cleaned, so any other ':' becomes '_'.
+        /// Returns "" if nothing is left.
+        /// </summary>
+        internal static string MakeLegalName(string name)
+        {
+            name = name.Replace(" ", "");
+            int colon = name.IndexOf(':');
+            if (colon > 0 && colon == name.LastIndexOf(':') && IsNCName(name, 0, colon))
+            {
+                string prefixedName = name.Substring(0, colon + 1) + MakeNCName(name.Substring(colon + 1));
+                string prefix;
+                if (TryGetNamePrefix(prefixedName, out prefix))
+                {
+                    return prefixedName;
+                }
+            }
+
+            return MakeNCName(name);
+        }
+
+        /// <summary>
+        /// Returns 'name' as a valid XML name without a colon: MakeLegalIdentifier's changes, then every other character
+        /// an XML name cannot contain (including ':') becomes '_', and '_' is added before a first character a name
+        /// cannot start with.  Returns "" if 'name' has no characters left.
+        /// </summary>
+        private static string MakeNCName(string name)
+        {
+            name = MakeLegalIdentifier(name);
+            if (name.Length == 0)
+            {
+                return name;
+            }
+
+            var sb = new StringBuilder(name.Length + 1);
+            if (!XmlConvert.IsStartNCNameChar(name[0]))
+            {
+                sb.Append('_');
+            }
+            foreach (char c in name)
+            {
+                sb.Append(XmlConvert.IsNCNameChar(c) ? c : '_');
+            }
+
+            return sb.ToString();
+        }
+
+        /// <summary>
         /// Generates a space separated list of set of keywords 'keywordSet' using the table 'keywords'
         /// It will generate new keyword names if needed and add them to 'keywords' if they are not present.  
         /// </summary>
@@ -1328,7 +1475,7 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                         keywordStr = "keyword_" + keyword.ToString("x");
                         if (keywordNames != null)
                         {
-                            keywordStr = MakeUniqueKeywordName(keywordStr, keyword, keywordNames);
+                            keywordStr = MakeUniqueName(keywordStr, keyword.ToString("x"), keywordNames);
                         }
                         keywords[keyword] = keywordStr;
                     }
@@ -1353,15 +1500,38 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
         }
 
         /// <summary>
-        /// Returns 'name', or if 'names' already has it, 'name' followed by the keyword's mask, and adds it to 'names'.
+        /// Returns 'name', or if 'names' already has it, 'name' followed by '_' and 'value' (a keyword's mask or a level's
+        /// value) until it does not, and adds it to 'names'.
         /// </summary>
-        private static string MakeUniqueKeywordName(string name, ulong mask, HashSet<string> names)
+        private static string MakeUniqueName(string name, string value, HashSet<string> names)
         {
             while (!names.Add(name))
             {
-                name = name + "_" + mask.ToString("x");
+                name = name + "_" + value;
             }
             return name;
+        }
+
+        /// <summary>
+        /// Returns the manifest name of 'level': winmeta.xml's name for 0-15, otherwise the provider's own level.  A level
+        /// the provider does not declare is added to 'providerLevels' as level_&lt;value&gt;, unique among 'levelNames'.
+        /// </summary>
+        internal static string GetLevelName(SortedDictionary<int, KeyValuePair<string, string>> providerLevels, HashSet<string> levelNames, byte level)
+        {
+            string winmetaName = WinmetaNames.GetLevelName(level);
+            if (winmetaName != null)
+            {
+                return winmetaName;
+            }
+
+            KeyValuePair<string, string> providerLevel;
+            if (!providerLevels.TryGetValue(level, out providerLevel))
+            {
+                string name = MakeUniqueName("level_" + level.ToString(), level.ToString(), levelNames);
+                providerLevels[level] = providerLevel = new KeyValuePair<string, string>(name, name);
+            }
+
+            return providerLevel.Key;
         }
 
         /// <summary>
