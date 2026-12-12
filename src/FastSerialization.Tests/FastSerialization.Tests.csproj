@@ -23,6 +23,7 @@
   <ItemGroup>
     <ProjectReference Include="..\PerfView.TestUtilities\PerfView.TestUtilities.csproj" />
     <ProjectReference Include="..\FastSerialization\FastSerialization.csproj" />
+    <ProjectReference Include="..\MemoryGraph\MemoryGraph.csproj" />
   </ItemGroup>
 
   <ItemGroup>
