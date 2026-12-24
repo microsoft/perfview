@@ -1,4 +1,5 @@
 using Microsoft.Diagnostics.Symbols;
+using System.Threading.Tasks;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -1606,6 +1607,56 @@ namespace TraceEventTests
                 "_ZStssIcSt11char_traitsIcESaIcEEDTcl21__char_traits_cmp_catIT0_ELi0EEERKNSt7__cxx1112basic_stringIT_S3_T1_EESB_");
             Assert.NotNull(result);
             Assert.Contains("operator<=>", result);
+        }
+
+        #endregion
+
+        #region Function Parameters in Expressions
+
+        [Theory]
+        // template <class T> auto call_twice(T x) -> decltype(twice(x))
+        [InlineData("_Z10call_twiceIiEDTcl5twicefp_EET_", "call_twice<int>(int)")]
+        // template <class O, class T> auto member(O o, T x) -> decltype(o.get(x))
+        [InlineData("_Z6memberI1SiEDTcldtfp_3getfp0_EET_T0_", "member<S, int>(S, int)")]
+        // template <class T> auto cq(const T x) -> decltype(twice(x))
+        [InlineData("_Z2cqIiEDTcl5twicefpK_EET_", "cq<int>(int)")]
+        // template <class T> template <class U> auto Q<T>::call(U u) -> decltype(this->get(u))
+        [InlineData("_ZN1QIiE4callIiEEDTclptfpT3getfp_EET_", "Q<int>::call<int>(int)")]
+        // template <class T, class U> auto last(T x, U y, decltype(twice(y)) z) -> decltype(twice(z))
+        [InlineData("_Z4lastIilEDTcl5twicefp1_EET_T0_DTcl5twicefL0p0_EE", "last<int, long>(int, long, decltype(twice(fp0)))")]
+        // template <class C, class A, class B> auto make(A a, B b) -> decltype(C(a, b))
+        [InlineData("_Z4makeI2P2ilEDTcvT__fp_fp0_EET0_T1_", "make<P2, int, long>(int, long)")]
+        public void WhenExpressionContainsFunctionParamThenDemanglesCorrectly(string input, string expected)
+        {
+            Assert.Equal(expected, _demangler.Demangle(input));
+        }
+
+        [Theory]
+        // Pack expansions (sp) in expressions are not parsed. This must return, not loop on the argument.
+        // template <class... A> auto fwd(A... a) -> decltype(sum(a...))
+        [InlineData("_Z3fwdIJidEEDTcl3sumspfp_EEDpT_")]
+        // template <class C, class... A> auto construct(A... a) -> decltype(C(1, a...))
+        [InlineData("_Z9constructI2P2JlEEDTcvT__Li1Espfp_EEDpT0_")]
+        public async Task WhenExpressionArgumentIsNotSupportedThenReturnsNull(string input)
+        {
+            Task<string> demangleTask = Task.Run(() =>
+            {
+#if NETCOREAPP
+                long before = System.GC.GetAllocatedBytesForCurrentThread();
+#endif
+                string result = _demangler.Demangle(input);
+#if NETCOREAPP
+                long allocated = System.GC.GetAllocatedBytesForCurrentThread() - before;
+                // Demangle also returns null when it catches OutOfMemoryException.
+                Assert.InRange(allocated, 0, 1024 * 1024);
+#endif
+                return result;
+            });
+
+            // Allow generous headroom for slow CI machines.
+            Task completedTask = await Task.WhenAny(demangleTask, Task.Delay(30000));
+            Assert.True(completedTask == demangleTask, "Demangling an unsupported expression did not terminate (infinite loop).");
+            Assert.Null(await demangleTask);
         }
 
         #endregion

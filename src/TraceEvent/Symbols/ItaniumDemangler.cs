@@ -2358,6 +2358,13 @@ namespace Microsoft.Diagnostics.Symbols
                         return ParseTemplateParam();
                     }
 
+                    // Function parameter: fp <number> _  or  fL <number> p <number> _
+                    if (LookAhead("fp") ||
+                        (LookAhead("fL") && _pos + 2 < _endOffset && char.IsDigit(_input[_pos + 2])))
+                    {
+                        return ParseFunctionParam();
+                    }
+
                     // sizeof(type): st <type>
                     if (LookAhead("st"))
                     {
@@ -2614,6 +2621,7 @@ namespace Microsoft.Diagnostics.Symbols
                     }
 
                     // Fallback: consume characters until 'E' or '_' at the correct nesting level.
+                    int fallbackStart = _pos;
                     var sb = AcquireSb();
                     int nestDepth = 0;
                     while (HasMore)
@@ -2680,12 +2688,53 @@ namespace Microsoft.Diagnostics.Symbols
 
                     string fallbackResult = sb.ToString();
                     ReleaseSb();
+
+                    // Nothing was consumed, so this is not an expression. An empty result would make the
+                    // callers that parse arguments until 'E' call again at the same position.
+                    if (_pos == fallbackStart)
+                    {
+                        return null;
+                    }
+
                     return fallbackResult;
                 }
                 finally
                 {
                     _depth--;
                 }
+            }
+
+            // <function-param> ::= fp <CV-qualifiers> _                      (first parameter)
+            //                  ::= fp <CV-qualifiers> <number> _             (parameter at index number+1)
+            //                  ::= fL <number> p <CV-qualifiers> _           (parameter of an enclosing function)
+            //                  ::= fL <number> p <CV-qualifiers> <number> _
+            //                  ::= fpT                                       (this)
+            /// <summary>
+            /// Parses a reference to a function parameter, e.g. the "x" in "decltype(f(x))".
+            /// The mangled name does not contain the parameter's name, so this returns "fp", "fp0", "fp1", ...
+            /// </summary>
+            private string ParseFunctionParam()
+            {
+                if (TryConsume("fpT"))
+                {
+                    return "this";
+                }
+
+                if (!TryConsume("fp"))
+                {
+                    _pos += 2; // skip "fL"
+                    ParsePositiveNumber();
+                    Expect('p');
+                }
+
+                while (HasMore && (_input[_pos] == 'r' || _input[_pos] == 'V' || _input[_pos] == 'K'))
+                {
+                    _pos++;
+                }
+
+                string index = HasMore && char.IsDigit(_input[_pos]) ? ParsePositiveNumber().ToString() : "";
+                Expect('_');
+                return string.Concat("fp", index);
             }
 
             /// <summary>
