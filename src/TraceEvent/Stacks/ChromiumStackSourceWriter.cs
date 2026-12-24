@@ -96,7 +96,7 @@ namespace Microsoft.Diagnostics.Tracing.Stacks.Formats
                 var frameInfo = frame.Value;
                 writer.Write($"\"{frameId}\": {{");
                 writer.Write($"\"name\": \"{GetEscaped(frameInfo.Name, escapedNames)}\", ");
-                writer.Write($"\"category\": \"{frameInfo.Category}\"");
+                writer.Write($"\"category\": \"{GetEscaped(frameInfo.Category, escapedNames)}\"");
                 if (frameInfo.ParentId != -1)
                     writer.Write($", \"parent\": {frameInfo.ParentId}");
                 writer.Write("}");
