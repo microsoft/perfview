@@ -2,11 +2,13 @@
 using Microsoft.Diagnostics.Tracing;
 using Microsoft.Diagnostics.Tracing.Etlx;
 using Microsoft.Diagnostics.Tracing.Stacks;
+using Microsoft.Diagnostics.Tracing.Stacks.Formats;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Text.Json;
 using Xunit;
 
 using static Microsoft.Diagnostics.Tracing.Stacks.StackSourceWriterHelper;
@@ -406,6 +408,38 @@ namespace TraceEventTests
             Assert.Equal(expected, GetEscaped(name, escapedNames));
             Assert.True(escapedNames.ContainsKey(name));
             Assert.Equal(expected, escapedNames[name]);
+        }
+
+        [Theory]
+        [InlineData("EventData: Message=He said \"stop\"!", "EventData: Message=He said \"stop\"")]
+        [InlineData(@"EventData: Path=C:\temp\new!", @"EventData: Path=C:\temp\new")]
+        [InlineData("app!Main", "app")]
+        public void ChromiumExportEscapesCategory(string frameName, string expectedCategory)
+        {
+            var stackSource = new InternStackSource();
+            var interner = stackSource.Interner;
+            var stackIndex = interner.CallStackIntern(interner.FrameIntern("Thread (123)"), StackSourceCallStackIndex.Invalid);
+            stackIndex = interner.CallStackIntern(interner.FrameIntern(frameName), stackIndex);
+            stackSource.AddSample(new StackSourceSample(stackSource) { StackIndex = stackIndex, TimeRelativeMSec = 1, Metric = 1 });
+            interner.DoneInterning();
+
+            string filePath = Path.GetTempFileName();
+            try
+            {
+                ChromiumStackSourceWriter.WriteStackViewAsJson(stackSource, filePath, compress: false);
+
+                using (var json = JsonDocument.Parse(File.ReadAllText(filePath)))
+                {
+                    var categories = json.RootElement.GetProperty("stackFrames").EnumerateObject()
+                        .Select(frame => frame.Value.GetProperty("category").GetString());
+
+                    Assert.Contains(expectedCategory, categories);
+                }
+            }
+            finally
+            {
+                File.Delete(filePath);
+            }
         }
 
         #region private
