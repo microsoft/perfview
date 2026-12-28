@@ -215,6 +215,42 @@ namespace TraceEventTests.Regression
         }
 
         #region private
+        [Fact]
+        public void FixedStringsStopAtTheFirstNullAndKeepEveryCharValue()
+        {
+            IsolatedTest.Run(() =>
+            {
+                // Every non-zero byte, then a null, then data that must not be read.
+                byte[] ansi = new byte[1 + 255 + 1 + 2];
+                for (int i = 1; i <= 255; i++)
+                    ansi[i] = (byte)i;
+                ansi[257] = 65;
+                ansi[258] = 66;
+                var expectedAnsi = new char[255];
+                for (int i = 0; i < expectedAnsi.Length; i++)
+                    expectedAnsi[i] = (char)(i + 1);
+                WithBuffer(ansi, pointer =>
+                {
+                    Assert.Equal(new string(expectedAnsi), TraceEventRawReaders.ReadFixedAnsiString(pointer, 1, 259, 258));
+                    Assert.Equal(string.Empty, TraceEventRawReaders.ReadFixedAnsiString(pointer, 0, 259, 4));
+                    Assert.Equal(string.Empty, TraceEventRawReaders.ReadFixedAnsiString(pointer, 1, 259, 0));
+                });
+
+                // An odd offset, a surrogate pair, the highest char value, and no terminator within the count.
+                string text = "A\u00e9\u4e2d\ud83d\ude00\uffff";
+                byte[] unicode = new byte[1 + text.Length * sizeof(char) + sizeof(char)];
+                System.Text.Encoding.Unicode.GetBytes(text.ToCharArray(0, 3), 0, 3, unicode, 1);
+                for (int i = 3; i < text.Length; i++)
+                    BitConverter.GetBytes(text[i]).CopyTo(unicode, 1 + i * sizeof(char));
+                WithBuffer(unicode, pointer =>
+                {
+                    Assert.Equal(text, TraceEventRawReaders.ReadFixedUnicodeString(pointer, 1, unicode.Length, text.Length + 1));
+                    Assert.Equal(text.Substring(0, 2), TraceEventRawReaders.ReadFixedUnicodeString(pointer, 1, unicode.Length, 2));
+                    Assert.Equal(string.Empty, TraceEventRawReaders.ReadFixedUnicodeString(pointer, 1, unicode.Length, 0));
+                });
+            }, GetType());
+        }
+
         private static unsafe void WithBuffer(byte[] payload, Action<IntPtr> test)
         {
             byte[] storage = new byte[payload.Length + 32];
