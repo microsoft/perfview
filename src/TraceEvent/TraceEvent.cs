@@ -4550,36 +4550,29 @@ namespace Microsoft.Diagnostics.Tracing
             return result;
         }
 
-        internal static string ReadFixedAnsiString(IntPtr pointer, int offset, int bufferLength, int charCount)
+        internal static unsafe string ReadFixedAnsiString(IntPtr pointer, int offset, int bufferLength, int charCount)
         {
             ValidateRange(offset, charCount, bufferLength);
-            StringBuilder result = new StringBuilder();
-            for (int i = 0; i < charCount; i++)
+            byte* start = (byte*)pointer + offset;
+            int length = 0;
+            while (length < charCount && start[length] != 0)
             {
-                char value = (char)ReadByteUnchecked(pointer, offset + i);
-                if (value == 0)
-                {
-                    break;
-                }
-                result.Append(value);
+                length++;
             }
-            return result.ToString();
+            // Each byte becomes the char with the same value, which is what ISO-8859-1 decoding does.
+            return length == 0 ? string.Empty : s_latin1.GetString(start, length);
         }
 
-        internal static string ReadFixedUnicodeString(IntPtr pointer, int offset, int bufferLength, int charCount)
+        internal static unsafe string ReadFixedUnicodeString(IntPtr pointer, int offset, int bufferLength, int charCount)
         {
             ValidateElements(offset, charCount, sizeof(char), bufferLength);
-            StringBuilder result = new StringBuilder();
-            for (int i = 0; i < charCount; i++)
+            char* start = (char*)((byte*)pointer + offset);
+            int length = 0;
+            while (length < charCount && start[length] != 0)
             {
-                char value = (char)ReadInt16Unchecked(pointer, offset + i * sizeof(char));
-                if (value == 0)
-                {
-                    break;
-                }
-                result.Append(value);
+                length++;
             }
-            return result.ToString();
+            return new string(start, 0, length);
         }
 
         internal static int SkipUTF8String(IntPtr pointer, int offset, int bufferLength)
@@ -4750,6 +4743,8 @@ namespace Microsoft.Diagnostics.Tracing
         }
 
         #region private
+        private static readonly Encoding s_latin1 = Encoding.GetEncoding("iso-8859-1");
+
         private static void ValidateElements(int offset, int count, int elementSize, int bufferLength)
         {
             ValidateRange(offset, 0, bufferLength);
