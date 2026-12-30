@@ -327,7 +327,11 @@ namespace Microsoft.Diagnostics.Tracing.Parsers
                 {
                     Debug.Assert(data.ThreadID >= 0);
                     Debug.Assert(data.ProcessID >= 0);
-                    state.threadIDtoProcessID.Add(data.ThreadID, 0, data.ProcessID);
+                    // A new thread owns its ID only from now on.  In a circular buffer, an earlier thread that had the same ID
+                    // may have lost its start, and must still be found with threadIDtoProcessIDRundown.
+                    // Threads in the rundown at the start of the session (DCStart) were already running, so they use time 0.
+                    long startTimeQPC = data.Opcode == TraceEventOpcode.Start ? data.TimeStampQPC : 0;
+                    state.threadIDtoProcessID.Add(data.ThreadID, startTimeQPC, data.ProcessID);
                 };
                 ThreadEndGroup += delegate (ThreadTraceData data)
                 {

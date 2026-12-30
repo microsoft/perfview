@@ -50,7 +50,7 @@ namespace TraceEventTests
         }
 
         protected void Emit(Guid provider, ushort id, byte opcode, long qpc, int threadId, bool classic, byte[] payload,
-            TraceEventNativeMethods.EVENT_HEADER_EXTENDED_DATA_ITEM* extended = null)
+            TraceEventNativeMethods.EVENT_HEADER_EXTENDED_DATA_ITEM* extended = null, int? processId = null)
         {
             fixed (byte* bytes = payload)
             {
@@ -61,14 +61,16 @@ namespace TraceEventTests
                 record.EventHeader.Version = 2;
                 record.EventHeader.Flags = TraceEventNativeMethods.EVENT_HEADER_FLAG_64_BIT_HEADER;
                 if (classic) { record.EventHeader.Flags |= TraceEventNativeMethods.EVENT_HEADER_FLAG_CLASSIC_HEADER; }
-                record.EventHeader.ProcessId = m_processId;
+                record.EventHeader.ProcessId = processId ?? m_processId;
                 record.EventHeader.ThreadId = threadId;
                 record.EventHeader.TimeStamp = qpc;
                 record.UserData = (IntPtr)bytes;
                 record.UserDataLength = (ushort)payload.Length;
                 record.ExtendedData = extended;
                 record.ExtendedDataCount = (ushort)(extended == null ? 0 : 1);
-                Dispatch(Lookup(&record));
+                TraceEvent data = Lookup(&record);
+                if (data.NeedsFixup) { data.FixupData(); }      // As the real sources do before they dispatch.
+                Dispatch(data);
             }
         }
 
